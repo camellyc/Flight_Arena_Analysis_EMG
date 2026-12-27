@@ -72,8 +72,9 @@ def combined_table(sess, cfg, events, spiracle=None, wings=None, visual=None) ->
         if sess.has(ch.wba_left) and sess.has(ch.wba_right):
             df["wba_left_v"], df["wba_right_v"] = daq(ch.wba_left), daq(ch.wba_right)
             df["wba_v"] = (df["wba_left_v"] + df["wba_right_v"]) / 2
-        light = events[(events["kind"] == "opto") & ~events["sham"].astype(bool)]
-        df["opto_on"] = np.any([(df["time_s"] >= e.onset_s) & (df["time_s"] < e.offset_s) for e in light.itertuples()], axis=0).astype(int) if len(light) else 0
+        df["opto_on"] = 0
+        for e in events[(events["kind"] == "opto") & ~events["sham"].astype(bool)].itertuples():
+            df.loc[(df["time_s"] >= e.onset_s) & (df["time_s"] < e.offset_s), "opto_on"] = 1
         if sess.has(ch.arena_x):
             df["arena_x"] = daq(ch.arena_x, smooth=False)
         if b in zero:

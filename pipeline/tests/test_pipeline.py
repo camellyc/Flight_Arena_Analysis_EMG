@@ -1,6 +1,4 @@
 """The whole pipeline on synthetic sessions whose true answers are known (flightarena.demo)."""
-import json
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -152,7 +150,7 @@ def test_manifest_keeps_what_you_typed_and_overrides_one_session(opto):
 
 
 def test_a_table_that_does_not_cover_all_frames(opto):
-    table, cfg = steps.table_path(opto.cfg, opto.base, "spiracle"), opto.cfg
+    table = steps.table_path(opto.cfg, opto.base, "spiracle")
     full = pd.read_excel(table)
     try:
         full.iloc[:-7].to_excel(table, index=False)                                               # the last 7 frames were not measured
@@ -316,6 +314,32 @@ def test_several_blocks(make_run):
     assert c["block"].unique().tolist() == [1, 2] and c["time_s"].iat[-1] == pytest.approx(29.999) and len(c) == 30000
     assert c[c.block == 2]["rescaled_intensity"].isna().all()                                             # the Phantom recorded block 1 only
     assert run.report(3)["epochs"] == {"opto": 4}
+
+
+def test_phantom_recording_in_every_block(make_run):
+    run = make_run(dict(blocks=2, phantom_blocks=(1, 2), trial_length=15.0, windows=((6.0, 9.0),), phantom_window=(3.0, 12.0)), run_steps=(0, 1, 2, 3, 4))
+    names = sorted(f.name for f in (run.folder / "data").glob("*PhantomCamera*"))
+    assert [n.split("_PhantomCamera")[1] for n in names] == ["_block1.xlsx", "_block2.xlsx"]              # one table per recording
+    frames, report = run.csv(1, "_frames_phantom.csv"), run.report(1)
+    assert report["warnings"] == [w for w in report["warnings"] if "between or after the blocks" in w]    # only the Basler note
+    assert [b["block"] for b in report["phantom"]["blocks"]] == [1, 2]
+    for block, times in run.truth["frame_times_by_block"].items():
+        mine = frames[frames.block == block]
+        np.testing.assert_allclose(mine["time_s"], times, atol=1e-9)
+        assert mine["frame"].tolist() == list(range(1, len(times) + 1))                                   # frames are numbered per recording
+    assert frames[frames.block == 2]["time_s"].min() > 15
+    spiracle = run.csv(2, "_spiracle_frames.csv")
+    np.testing.assert_array_equal(spiracle["occluded"].astype(bool), run.truth["occluded"])
+    np.testing.assert_allclose(spiracle["normalized_intensity"], run.truth["ratio"], rtol=1e-6)
+    assert set(run.report(2)["spiracle"]) == {"block 1", "block 2"}                                       # each recording is rescaled on its own
+    c = run.csv(2, "_combined.csv")
+    assert c[c.block == 1]["rescaled_intensity"].notna().sum() > 9000 and c[c.block == 2]["rescaled_intensity"].notna().sum() > 9000
+    e = run.csv(3, "_epochs.csv")
+    assert e.groupby("epoch_id")["block"].first().to_dict() == {"opto1": 1, "opto2": 2} and e.groupby("epoch_id")["rescaled_intensity"].count().min() > 8000
+    traces = pd.read_csv(next((run.folder / "out/4_summary").glob("*/opto_3000ms_5V/traces.csv")))
+    covered = traces["t_rel_s"].between(-3.4, 6.0)                                                        # the Phantom ran from 2.6 to 12 s of each block
+    assert (traces["rescaled_intensity_n"][covered] == 1).all() and (traces["wingbeat_frequency_n"] == 1).all()   # two events, one trial, one fly
+    assert bool(pd.read_csv(run.cfg.out_dir + "/0_manifest.csv")["spiracle_table"].iat[0])
 
 
 # ================================================================== the closing reference pulse

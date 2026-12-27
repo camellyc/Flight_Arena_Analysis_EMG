@@ -18,7 +18,7 @@ from .session import Session, per_block
 FOLDERS = {1: "1_sync", 2: "2_signals", 3: "3_epochs", 4: "4_summary"}
 NAMES = {1: "sync", 2: "signals", 3: "epochs"}
 # The settings each step reads. A step runs again when one of them, or one of its input files, changes.
-SETTINGS = {1: ["channels", "ttl", "events", "phantom", "visual", "wings"],
+SETTINGS = {1: ["channels", "ttl", "events", "phantom", "visual", "wings", "signals"],
             2: ["channels", "spiracle", "wings", "signals", "visual"],
             3: ["epochs", "metrics"]}
 USER_COLUMNS = ["include", "exclude_reason"]
@@ -79,8 +79,9 @@ def depends_on(cfg, step: int, base: str) -> dict:
 
 def write_report(cfg, step: int, base: str, **content) -> None:
     """<base>_<step>.json: what the step found, and what it depended on."""
-    report = {"created": datetime.datetime.now().isoformat(timespec="seconds"), "step": step, "base": base,
-              **_clean(content), "depends_on": depends_on(cfg, step, base)}
+    from . import __version__
+    report = {"created": datetime.datetime.now().isoformat(timespec="seconds"), "flightarena": __version__, "step": step,
+              "base": base, **_clean(content), "depends_on": depends_on(cfg, step, base)}
     out_path(cfg, step, base, f"_{NAMES[step]}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
 
 
@@ -183,7 +184,7 @@ def step1_sync(cfg, base: str) -> dict:
         elif path.exists():
             path.unlink()
     warnings = ev_report["warnings"] + ph_report.get("warnings", []) + bs_report.get("warnings", [])
-    plots.sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, out_path(cfg, 1, base, "_sync"))
+    plots.sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, out_path(cfg, 1, base, "_sync"), warnings)
     write_report(cfg, 1, base, events=ev_report, phantom=ph_report, basler=bs_report, warnings=warnings)
     return {"warnings": warnings}
 
@@ -277,8 +278,9 @@ def run(config, steps=(0, 1, 2, 3, 4), force: bool = False, only: str | None = N
                 if strict:
                     raise
                 line[NAMES[step]] = f"ERROR: {err}"
+                now = datetime.datetime.now().isoformat(timespec="seconds")
                 with (Path(cfg.out_dir) / "errors.log").open("a", encoding="utf-8") as log:
-                    log.write(f"\n=== {datetime.datetime.now().isoformat(timespec='seconds')} step {step} {base} ===\n{traceback.format_exc()}")
+                    log.write(f"\n=== {now} step {step} {base} ===\n{traceback.format_exc()}")
                 break
         status.append(line)
         print("  " + base + "  " + "  ".join(f"{k}: {v}" for k, v in line.items() if k != "base"))

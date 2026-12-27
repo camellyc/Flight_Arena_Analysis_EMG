@@ -96,8 +96,8 @@ def chosen_cycles(combined, events, cfg) -> pd.DataFrame:
         return cycles[(cycles["onset_s"] >= rule[0] - 1e-9) & (cycles["offset_s"] <= rule[1] + 1e-9)]
     if SPIRACLE not in present(combined):
         return cycles
-    covered = [combined.loc[(combined["time_s"] >= c.onset_s) & (combined["time_s"] < c.offset_s), SPIRACLE].notna().mean() >= cfg.metrics.min_finite
-               for c in cycles.itertuples()]
+    time, seen = combined["time_s"], combined[SPIRACLE].notna()
+    covered = [seen[(time >= c.onset_s) & (time < c.offset_s)].mean() >= cfg.metrics.min_finite for c in cycles.itertuples()]
     return cycles[covered]
 
 
@@ -162,6 +162,7 @@ def build(combined, events, cfg) -> tuple[pd.DataFrame, pd.DataFrame]:
     for p, r in (event_epochs(combined, events, cfg), cycle_epochs(combined, events, cfg), named_windows(combined, cfg)):
         parts += p
         rows += r
-    epochs = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["epoch_id", "kind", "label", "event_id", "t_rel_s", "time_s"])
+    empty = pd.DataFrame(columns=["epoch_id", "kind", "label", "event_id", "t_rel_s", "time_s"])
+    epochs = pd.concat(parts, ignore_index=True) if parts else empty
     table = pd.DataFrame(rows, columns=["epoch_id", "kind", "label", "signal", "metric", "value"])
     return epochs, table

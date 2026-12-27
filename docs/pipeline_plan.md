@@ -1,7 +1,8 @@
-# Flight-arena analysis pipeline: plan for review
+# Flight-arena analysis pipeline: plan
 
-Status: proposal, 2026-12-27, revised after the first review round and a check against
-two real sessions (section 9). Nothing below is implemented yet.
+Status: approved and built (2026-12-27). The code is in [`pipeline/`](../pipeline) and its
+[README](../pipeline/README.md) describes what it does now. This document is the plan as it
+was reviewed; where the build departed from it, section 12 says how and why.
 
 ## 1. Goal
 
@@ -401,15 +402,51 @@ Settled in the first review round:
 - Sessions recorded in September 2026 or earlier do not go through the new pipeline.
 - The frame-clock pulses are wide (3.2 ms measured) and frames are taken on the rising edge.
 
-Still open:
+Answered in the second round:
 
-1. Home of the code: this repository under `pipeline/`, or a new repository?
-2. Yes or no on the nine points of section 6, in particular N = flies (5).
-3. In the two example sessions the opto window is the last 2 s of the Phantom recording,
-   so no spiracle frames follow it. Is that pulse a response to analyse, or a
-   closed-spiracle reference for scaling the aperture? The answer sets what step 3 cuts
-   for this kind of session and what "0" means in the rescaling.
-4. Anything in section 5 to drop, or anything missing from it?
-5. One matching `_PhantomCamera.xlsx` and `_TopCamera.csv`, from any session, to test
-   step 2 on real tables. Later, one session of each other kind: oscillating visual,
-   fixed fps, and one with an EMG electrode.
+1. Home of the code: this repository, under `pipeline/`.
+2. The nine points of section 6: all accepted.
+3. The opto pulse at the end of the Phantom recording is a reference that closes the
+   spiracle completely, not a response to analyse. Such a pulse now gets the role
+   `reference` (section 12).
+4. Section 5: no change was requested.
+5. No ImageJ or Benifly tables exist yet for the new sessions. Steps 2 to 4 were built and
+   tested on synthetic sessions and on stand-in tables; real tables remain to be tried.
+
+## 12. As built: where the code departs from this plan
+
+- **Number of Phantom frames (step 1).** The plan took it from the rows of the ImageJ
+  table. Built: from the count of saved files stored in the session, cross-checked against
+  the Recording gate (the gate holds the clock edges inside it plus the one before it, as in
+  both real sessions). Step 1 therefore reads only the `.mat`. Step 2 requires the table to
+  have one row per saved frame and stops the session with a message otherwise, because
+  which frames are missing cannot be known; `spiracle.covers: first` or `last` states it.
+- **Reference pulse.** The events table has a `role` column. An opto event that ends
+  together with the Phantom recording is a `reference`: kept out of the stimulus summaries
+  (`summary.roles`), and usable as the zero of the aperture scale
+  (`spiracle.rescale.zero: reference`). The default zero stays the 1st percentile.
+- **When a step reruns.** Not "outputs older than inputs" but: its settings, or the size or
+  time stamp of an input file, differ from what its report recorded. This also notices a
+  table that was copied in with an old date.
+- **Epochs are on a regular grid** of time relative to their event, 0 exactly at the event.
+  A measured cycle start rarely falls on a sample; cutting rows would have left the first
+  point of every cycle average without data.
+- **Step 4 runs whatever the sessions allow**; there is no list of analyses to switch on.
+  Output folders are `4_summary/<group>/...`, not `4_summary/<analysis>/<group>/`.
+- **Fly-level lock-in** combines the trials of a fly the way a trial combines its cycles
+  (circular mean of phases, mean variance explained, rise and fall on the mean trace).
+- **The phase-shuffle p-value is not carried over** (row 17 of section 5). Shuffling phases
+  keeps the amplitude at the stimulus frequency, so on a complete cycle every surrogate
+  equals the data and the p-value was rounding noise; a test demonstrates it. A Rayleigh
+  test of the units' phases is reported instead.
+- **One threshold for paired tests** (`summary.min_pairs`, default 5) in place of the 2, 5
+  or 6 of the individual notebook cells (rows 15, 19, 20).
+- **Condition comparison (4C)** compares every measurement of the named window, including
+  the correlations with the spiracle; it draws paired means, not trace overlays (group
+  traces per condition come from adding the condition to `summary.group_by`).
+- **Not built:** the optional `flying` flag; special handling of the analyzer columns for
+  an immobilised fly (they are written and can be ignored). Built from the optional list:
+  the per-fly scalar table for opto, and the wingbeat phase of every frame, to which a
+  check of the analyzer's frequency reading against the frame rate was added.
+- **Multi-block Basler frames** remain approximate after block 1, as section 4 describes;
+  the suggested change to `run_session_unified.m` (section 9) still stands.

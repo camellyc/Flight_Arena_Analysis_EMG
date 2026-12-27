@@ -1,0 +1,17 @@
+# The same flies under two conditions, compared pairwise.
+# The condition can be any column of 0_manifest.csv: one from the session (co2, phantom_position,
+# stimulus_regime, ...) or one you add by hand (for example "duration" with 30min / 60min).
+
+data_dir: D:/flight_arena/2027_03_co2
+out_dir: D:/flight_arena/2027_03_co2_analysis
+
+epochs:
+  windows: {flight: [10, 70]}
+
+summary:
+  compare:
+    column: co2                # manifest column that holds the condition
+    a: "OFF"
+    b: "ON"                    # differences are reported as b - a
+    window: flight             # which named window to compare
+    # pair_by: [date, genotype, fly]            # what identifies an animal (the default)

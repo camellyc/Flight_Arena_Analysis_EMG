@@ -1,0 +1,18 @@
+# Oscillating visual stimulus (closed loop on X, sine on Y), spiracle imaging on the wingbeat clock.
+# Stimulus cycles are found from the recorded arena Y signal; by default the cycles covered by the
+# Phantom recording are analysed.
+
+data_dir: D:/flight_arena/2027_01_oscillation
+out_dir: D:/flight_arena/2027_01_oscillation_analysis
+
+epochs:
+  cycles: auto                 # or [20, 60] to choose the stimulus periods by hand (seconds)
+  windows: {flight: [10, 60]}  # optional: a named window, averaged and measured like the cycles
+
+metrics:
+  gate_var_explained: 0.05     # a response counts as tracking the stimulus from here on
+
+# visual:
+#   period_s: {5: 20}          # stimulus period for each velocity-function id, if yours differ
+#   reference: model           # use the modelled sine instead of the measured one
+#   model_zero_s: 0

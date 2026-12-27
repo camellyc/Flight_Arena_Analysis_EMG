@@ -1,0 +1,17 @@
+# Trials that end with a light pulse to close the spiracle completely (the closed reference).
+# A pulse that ends together with the Phantom recording is recognised as such (events.reference:
+# auto): it is kept out of the stimulus summaries and can define the zero of the aperture scale.
+
+data_dir: D:/flight_arena/2026_12_rewatered
+out_dir: D:/flight_arena/2026_12_rewatered_analysis
+
+spiracle:
+  rescale:
+    zero: reference            # 0 = median aperture during the second half of the reference pulse
+                               # (default "percentile": 0 = 1st percentile of the recording)
+
+epochs:
+  windows: {flight: [10, 70]}  # the stretch of flight to average and compare
+
+summary:
+  roles: [stimulus]            # add "reference" to also get traces around the closing pulse

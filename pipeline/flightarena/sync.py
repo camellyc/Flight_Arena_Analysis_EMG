@@ -255,6 +255,10 @@ def _fsync_frames(sess, cfg, block, m):
         rep["wingbeat_phase"] = info
         if phase is not None:
             frames["wb_phase_deg"] = phase
+            if sess.has(cfg.channels.wbf):      # one frame per wingbeat: the frame rate is the wingbeat frequency
+                channel = float(sess.ch(cfg.channels.wbf, block)[idx[0]:idx[-1] + 1].mean() * cfg.signals.wbf_hz_per_volt)
+                rep["wbf_check"] = {"clock_rate_hz": rep["mean_rate_hz"], "wbf_channel_hz": channel,
+                                    "channel_over_clock": channel / rep["mean_rate_hz"]}
     rep["warnings"] = warn
     return frames, rep
 

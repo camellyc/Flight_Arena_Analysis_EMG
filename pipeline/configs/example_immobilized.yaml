@@ -1,0 +1,12 @@
+# Immobilised fly, Phantom on its internal clock (fixed frame rate), several light pulses.
+# Frame times are counted from the trigger at the nominal frame rate (uncertain by one frame).
+# The analyzer columns are still written; with no flight they mean nothing and can be ignored.
+
+data_dir: D:/flight_arena/2027_04_immobilized
+out_dir: D:/flight_arena/2027_04_immobilized_analysis
+
+spiracle:
+  occlusion: {enabled: false}  # no wings or legs moving in front of the spiracle
+
+epochs:
+  opto: {pre_s: 2, post_s: 5, baseline_s: [-2, 0]}

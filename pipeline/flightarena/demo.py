@@ -65,13 +65,14 @@ def write_mat(path, variables: dict) -> None:
 
 def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, trial=1, date="2027-01-04", clock="120000",
                  fs=10000, trial_length=60.0, blocks=1, windows=((25.0, 35.0),), randomized=(), visual="closed_X",
-                 phantom="wingbeat", phantom_window=(15.0, 45.0), phantom_fps=500.0, basler=True, tables=True,
-                 co2="OFF", cues=(), seed=0, gain=1.0, delays=(2.0, 1.0, 0.5), occluded_share=0.01, tail_frames=40) -> dict:
+                 phantom="wingbeat", phantom_window=(15.0, 45.0), phantom_fps=500.0, phantom_blocks=(1,), basler=True,
+                 tables=True, co2="OFF", cues=(), seed=0, gain=1.0, delays=(2.0, 1.0, 0.5), occluded_share=0.01,
+                 tail_frames=40) -> dict:
     """Write one synthetic session (<base>.mat) and, with `tables`, its ImageJ-style xlsx and
     Benifly-style csv. Returns what a correct analysis must recover.
 
     phantom: 'wingbeat' (frame clock once per wingbeat), 'fsync' (regular external clock),
-             'fixed_fps' (internal clock) or None.
+             'fixed_fps' (internal clock) or None; recorded over `phantom_window` of each of `phantom_blocks`.
     windows: opto windows per block [(on, off), ...]; randomized: durations in ms, evenly spaced, 0 = sham.
     visual:  'closed_X' or 'closed_X_open_Y' (20 s sine on the Y axis; responses lag it by `delays`
              seconds for aperture, wing amplitude and wingbeat frequency)."""
@@ -129,7 +130,9 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
             for i in e:
                 data["basler_trigger"][i:i + int(fs / fps / 2)] = 5.0
             edge_times.append(np.append(e / fs, e[-1] / fs + (1 + np.arange(tail_frames)) / fps))   # with the tail
-        data["basler_shutter"] = 4.2 * (1 - np.clip(lfilter(np.ones(int(0.009 * fs)), [1], np.diff(data["basler_trigger"] > 2.5, prepend=0) > 0), 0, 1))
+        starts = np.diff(data["basler_trigger"] > 2.5, prepend=0) > 0
+        exposing = np.clip(lfilter(np.ones(int(0.009 * fs)), [1], starts), 0, 1)           # 9 ms from every trigger
+        data["basler_shutter"] = 4.2 * (1 - exposing)                                      # idle high, low while exposing
         video_times = np.concatenate(edge_times)
         truth["video_times"] = video_times
         n_video = len(video_times)
@@ -138,7 +141,7 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
 
     # ---- Phantom: frame clock, recording gate, trigger
     if phantom:
-        b0, pt = 0, 10                                              # recorded in block 1; 10 post-trigger frames
+        pt, recorded = 10, sorted(phantom_blocks)                   # 10 post-trigger frames
         if phantom == "wingbeat":
             edges = np.flatnonzero(np.diff(np.floor((theta - 1.0) / (2 * np.pi))) > 0) + 1
             width = int(0.0032 * fs)
@@ -146,33 +149,36 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
             edges, width = np.arange(0, n, int(fs / phantom_fps)), int(fs / phantom_fps / 2)
         for i in edges:
             data["phantom_fsync"][i:i + width] = 4.9
-        trigger = b0 * n_block + int(round(phantom_window[1] * fs))               # sample of the trigger pulse onset
-        start = b0 * n_block + int(round((phantom_window[0] - 0.44) * fs))
-        if phantom == "fixed_fps":
-            m = int(round((phantom_window[1] - phantom_window[0] + 0.44) * phantom_fps)) + pt
-            frame_times = trigger / fs + (np.arange(m) - (m - pt)) / phantom_fps
-        else:
-            first = np.searchsorted(edges, start)
-            last = np.searchsorted(edges, trigger, side="right") + pt - 1          # the pt-th edge after the trigger
-            frame_times = edges[first:last + 1] / fs
-        rec_on, rec_off = frame_times[0] + 0.002, frame_times[-1] + 0.001
-        data["phantom_recording"][int(round(rec_on * fs)):int(round(rec_off * fs))] = 5.0
-        attempted = np.zeros(blocks, dtype=bool)
-        attempted[b0] = True
-        per_block = lambda v: np.where(attempted, v, np.nan) if blocks > 1 else float(v)
+        frames, per = {}, {key: np.full(blocks, np.nan) for key in ("trigger_sample_idx", "file_count", "rec_on_time_s", "rec_off_time_s")}
+        for b in recorded:
+            first_sample = (b - 1) * n_block
+            trigger = first_sample + int(round(phantom_window[1] * fs))           # sample of the trigger pulse onset
+            start = first_sample + int(round((phantom_window[0] - 0.44) * fs))
+            if phantom == "fixed_fps":
+                m = int(round((phantom_window[1] - phantom_window[0] + 0.44) * phantom_fps)) + pt
+                times = trigger / fs + (np.arange(m) - (m - pt)) / phantom_fps
+            else:
+                first = np.searchsorted(edges, start)
+                last = np.searchsorted(edges, trigger, side="right") + pt - 1     # the pt-th edge after the trigger
+                times = edges[first:last + 1] / fs
+            rec_on, rec_off = times[0] + 0.002, times[-1] + 0.001                 # the gate rises during the first frame
+            data["phantom_recording"][int(round(rec_on * fs)):int(round(rec_off * fs))] = 5.0
+            frames[b] = times
+            per["trigger_sample_idx"][b - 1], per["file_count"][b - 1] = trigger - first_sample + 1, len(times)
+            per["rec_on_time_s"][b - 1], per["rec_off_time_s"][b - 1] = rec_on - first_sample / fs, rec_off - first_sample / fs
         phantom_struct = {
-            "enable": True, "attempted": attempted, "mode": "fixed_fps" if phantom == "fixed_fps" else "framesync",
-            "fps": phantom_fps, "trigger_at": "end", "pt_frames": float(pt), "window_s": np.array(phantom_window),
-            "trigger_sample_idx": per_block(trigger - b0 * n_block + 1), "file_count": per_block(len(frame_times)),
-            "rec_on_time_s": per_block(rec_on - b0 * trial_length), "rec_off_time_s": per_block(rec_off - b0 * trial_length),
-            "aqParams_readback": {"PTFrames": float(pt)}, "init_error": "", "record_each_block": False, "block_to_record": 1.0}
+            "enable": True, "attempted": np.isin(np.arange(1, blocks + 1), recorded),
+            "mode": "fixed_fps" if phantom == "fixed_fps" else "framesync", "fps": phantom_fps, "trigger_at": "end",
+            "pt_frames": float(pt), "window_s": np.array(phantom_window), **{k: v if blocks > 1 else float(v[0]) for k, v in per.items()},
+            "aqParams_readback": {"PTFrames": float(pt)}, "init_error": "", "record_each_block": len(recorded) > 1}
         if phantom == "fixed_fps":
             phantom_struct["pt_frames_set"] = float(pt)
-        truth["frame_times"] = frame_times
+        truth.update(frame_times=np.concatenate(list(frames.values())), frame_times_by_block=frames)
 
     # ---- file name and metadata, as the acquisition script builds them
     regime = "none" if not stim else f"{int(stim[0][4])}ms"
-    base = f"{date.replace('-', '_')[:4]}_{date[5:7]}{date[8:10]}_{clock}_{experiment}_Fly{fly}_Trial{trial}_{regime}_thorax_sp1_{visual}_{co2}"
+    stamp = f"{date[:4]}_{date[5:7]}{date[8:10]}_{clock}"
+    base = f"{stamp}_{experiment}_Fly{fly}_Trial{trial}_{regime}_thorax_sp1_{visual}_{co2}"
     params = {
         "acq": {"SampleRate": float(fs), "TrialLength": float(trial_length), "blocks": float(blocks)},
         "meta": {"experiment_name": experiment, "genotype": genotype, "flyNumber": str(fly), "trialNum": str(trial),
@@ -193,15 +199,21 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
 
     # ---- the tables ImageJ and Benifly would give
     if tables and phantom:
-        at = np.interp(truth["frame_times"], t, aperture)
-        ref = 1000 + 5 * rng.standard_normal(len(at))
-        roi = ref * (0.2 + 0.6 * at)
-        covered = rng.random(len(at)) < occluded_share              # a wing or leg in front: both raw values drop
-        truth.update(occluded=covered, ratio=roi / ref)
-        table = pd.DataFrame({"frame": np.arange(1, len(at) + 1), "roi": np.where(covered, 0.65 * roi, roi), "frame2": np.arange(1, len(at) + 1),
-                              "ref": np.where(covered, 0.65 * ref, ref), "ratio": roi / ref})
-        tables_written["spiracle"] = folder / f"{base}_PhantomCamera.xlsx"
-        table.to_excel(tables_written["spiracle"], index=False)
+        occluded, ratios, tables_written["spiracle"] = [], [], []
+        for b, times in truth["frame_times_by_block"].items():
+            at = np.interp(times, t, aperture)
+            ref = 1000 + 5 * rng.standard_normal(len(at))
+            roi = ref * (0.2 + 0.6 * at)
+            covered = rng.random(len(at)) < occluded_share          # a wing or leg in front: both raw values drop
+            number = np.arange(1, len(at) + 1)
+            table = pd.DataFrame({"frame": number, "roi": np.where(covered, 0.65 * roi, roi), "frame2": number,
+                                  "ref": np.where(covered, 0.65 * ref, ref), "ratio": roi / ref})
+            name = f"{base}_PhantomCamera.xlsx" if len(truth["frame_times_by_block"]) == 1 else f"{base}_PhantomCamera_block{b}.xlsx"
+            table.to_excel(folder / name, index=False)
+            tables_written["spiracle"].append(folder / name)
+            occluded.append(covered)
+            ratios.append(roi / ref)
+        truth.update(occluded=np.concatenate(occluded), ratio=np.concatenate(ratios))
     if tables and basler:
         wing = (np.interp(truth["video_times"], t, amplitude) - 3.1416) / 2
         tables_written["wings"] = folder / f"{base}_TopCamera.csv"

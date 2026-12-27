@@ -1,0 +1,15 @@
+# Optogenetic stimulation during flight, with or without the cameras.
+# Only what differs from flightarena/defaults.yaml needs to be here.
+# Run:  python -m flightarena run configs/example_opto.yaml
+
+data_dir: D:/flight_arena/2027_01_opto          # folder of the <base>.mat files (and the tables)
+out_dir: D:/flight_arena/2027_01_opto_analysis  # everything the pipeline writes; safe to delete
+
+# sessions: ["*_ChR_*.mat"]                     # only some of the sessions in data_dir
+
+epochs:
+  opto: {pre_s: 5, post_s: 5, baseline_s: [-2, 0]}    # window around every stimulus; baseline for ΔWBF and WBA %
+
+summary:
+  unit: fly                                     # one n = one fly (trials of a fly are averaged first)
+  # group_by: [genotype, stimulus_position]     # which sessions are averaged together

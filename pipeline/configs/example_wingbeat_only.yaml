@@ -1,0 +1,12 @@
+# Sessions without cameras, or cameras without tracking tables: wingbeat frequency and the
+# analyzer amplitudes only. Nothing needs switching off: what is absent is skipped.
+
+data_dir: D:/flight_arena/2027_02_wingbeat
+out_dir: D:/flight_arena/2027_02_wingbeat_analysis
+
+epochs:
+  opto: {pre_s: 5, post_s: 15, baseline_s: [-2, 0]}
+  cue: {pre_s: 5, post_s: 15, baseline_s: [-2, 0]}    # around cue beeps (something done by hand)
+
+plots:
+  stim_colors: {ChR: crimson, Chrimson: crimson, ACR: lightgreen, default: lightgray}

@@ -15,6 +15,8 @@ SIGNALS = {   # column -> (label, unit, colour)
     "wba_v": ("Analyzer amplitude", "V", "#E69F00"),
 }
 ROLE_COLORS = {"stimulus": "crimson", "reference": "0.45"}
+EPOCH_TITLES = {"opto": "around opto events", "cue": "around cue beeps", "cycle": "stimulus cycles", "window": "named windows"}
+EPOCH_XLABELS = {"cycle": "Time in cycle (s)", "window": "Time from window start (s)"}
 
 
 def set_style() -> None:
@@ -53,7 +55,7 @@ def shade_events(ax, events, t0=0.0) -> None:
 
 
 # ------------------------------------------------------------------------------- step 1
-def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path) -> None:
+def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, warnings=()) -> None:
     """One page to check the timing of a session by eye."""
     set_style()
     fig, ax = plt.subplots(2, 3, figsize=(17, 8))
@@ -116,11 +118,12 @@ def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path) 
         if "post_trigger_edges" in rep:
             lines += [f"  edges after trigger: {rep['post_trigger_edges']} (camera: {rep['post_trigger_frames_camera']})",
                       f"  doubled / skipped pulses: {rep['doubled_pulses']} / {rep['skipped_pulses']}"]
+        if "wbf_check" in rep:
+            lines.append(f"  analyzer WBF / frame-clock rate: {rep['wbf_check']['channel_over_clock']:.4f}")
     if bs_report:
         lines += ["", f"Basler ({bs_report['camera']}): {bs_report['n_trigger_edges']} trigger edges,",
                   f"  {bs_report['n_video_frames']} video frames, status: {bs_report['status']}"]
-    warnings = ph_report.get("warnings", []) + bs_report.get("warnings", [])
-    lines += ["", f"warnings: {len(warnings)}"] + ["  " + w[:95] for w in warnings[:6]]
+    lines += ["", f"warnings: {len(warnings)}"] + ["  " + w[:95] for w in list(warnings)[:6]]
     ax[1, 2].text(0, 1, "\n".join(lines), va="top", family="monospace", fontsize=8)
     ax[1, 2].set_axis_off()
     fig.suptitle(sess.base, fontsize=9)
@@ -140,7 +143,8 @@ def combined_figure(combined, events, spiracle, path, title="") -> None:
         ax.set_ylabel(label_of(column) if column in SIGNALS else "Stimulus velocity (frames/s)", fontsize=8)
         if column == "rescaled_intensity" and spiracle is not None:
             hidden = spiracle[spiracle["occluded"] == 1]
-            ax.plot(hidden["time_s"], np.full(len(hidden), ax.get_ylim()[0]), "|", color="0.4", ms=4, label=f"{len(hidden)} occluded frames")
+            ax.plot(hidden["time_s"], np.full(len(hidden), ax.get_ylim()[0]), "|", color="0.4", ms=4,
+                    label=f"{len(hidden)} occluded frames")
             ax.legend(fontsize=7, loc="upper right")
     axes[-1, 0].set_xlabel("Time (s)")
     fig.suptitle(title, fontsize=9)
@@ -161,8 +165,10 @@ def epochs_figure(epochs, events, path, title="") -> None:
         for i, signal in enumerate(signals):
             ax = axes[i, j]
             for n, (epoch_id, ep) in enumerate(groups):
-                color = ROLE_COLORS.get(ep["label"].iat[0], plt.cm.viridis(n / max(1, len(groups) - 1)) if len(groups) > 1 else color_of(signal))
-                ax.plot(ep["t_rel_s"], ep[signal], lw=0.8, color=color, label=f"{epoch_id} ({ep['label'].iat[0]})" if kind != "cycle" else epoch_id)
+                label = ep["label"].iat[0]
+                shade = plt.cm.viridis(n / max(1, len(groups) - 1)) if len(groups) > 1 else color_of(signal)
+                color = ROLE_COLORS.get(label, shade)
+                ax.plot(ep["t_rel_s"], ep[signal], lw=0.8, color=color, label=epoch_id if kind == "cycle" else f"{epoch_id} ({label})")
                 if kind == "opto" and i == 0 and duration.get(ep["event_id"].iat[0], 0) > 0:
                     for a in axes[:, j]:
                         a.axvspan(0, duration[ep["event_id"].iat[0]], color=color, alpha=0.08, lw=0)
@@ -171,10 +177,10 @@ def epochs_figure(epochs, events, path, title="") -> None:
             if j == 0:
                 ax.set_ylabel(label_of(signal), fontsize=8)
             if i == 0:
-                ax.set_title({"opto": "around opto events", "cue": "around cue beeps", "cycle": "stimulus cycles", "window": "named windows"}[kind], fontsize=9)
+                ax.set_title(EPOCH_TITLES[kind], fontsize=9)
                 if len(groups) <= 8:
                     ax.legend(fontsize=6, loc="best")
-        axes[-1, j].set_xlabel("Time in cycle (s)" if kind == "cycle" else "Time from window start (s)" if kind == "window" else "Time from onset (s)")
+        axes[-1, j].set_xlabel(EPOCH_XLABELS.get(kind, "Time from onset (s)"))
     fig.suptitle(title, fontsize=9)
     fig.tight_layout()
     save(fig, path)
