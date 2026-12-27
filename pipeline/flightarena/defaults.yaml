@@ -1,0 +1,101 @@
+# Every setting of the pipeline, with its default.
+# Put only the keys you want to change into your own config file; the rest keep these values.
+# An unknown or misspelled key is an error, not a silently ignored default.
+
+data_dir: null          # folder holding the <base>.mat files                        (required)
+out_dir: null           # folder the pipeline writes to; created if missing           (required)
+tables_dir: null        # folder of the ImageJ / Benifly tables; null = data_dir
+sessions: "*.mat"       # which sessions of data_dir to use: a glob, or a list of globs
+
+channels:               # names of the DAQ channels, as listed in params.data_rows
+  led: LED_driver
+  wbf: WBF
+  wba_left: WBA_left
+  wba_right: WBA_right
+  hutchen: hutchen_right
+  arena_x: arena_x
+  arena_y: arena_y
+  basler_trigger: basler_trigger
+  basler_shutter: basler_shutter
+  phantom_fsync: phantom_fsync
+  phantom_recording: phantom_recording
+
+ttl:
+  threshold_v: 1.5      # a TTL line at or above this is high
+  debounce_ms: 2.0      # an edge closer than this to the last kept edge is ignored
+                        # (capped at half the clock period, so fast clocks are not thinned)
+
+events:
+  reference: auto       # opto events that are references, not stimuli. auto = an event that ends with
+                        # the Phantom recording (the closing pulse at the end of a trial); none; or a
+                        # selector such as {source: window, index: -1}
+  led_gap_ms: 30        # LED pulses closer together than this belong to one stimulus
+  led_tolerance_ms: 1   # warn when the LED monitor and stimTable disagree by more than this
+
+phantom:
+  clock: auto           # auto (from phantom.mode in the file) | fsync | fixed_fps | none
+  n_frames: auto        # saved frames per recording: auto = the file count stored in the session
+                        # (else estimated from the Recording gate); or a number
+  phase_check: true     # wingbeat phase of every frame, when the clock runs once per wingbeat
+
+spiracle:               # ImageJ table: one row per Phantom frame
+  suffix: _PhantomCamera.xlsx
+  first_row: 2          # first data row; row 1 is the header
+  columns: {roi: B, ref: D, ratio: E}
+  covers: all           # all = one row per saved frame (anything else is an error);
+                        # first | last = a shorter table holds the first / the last frames
+  occlusion: {enabled: true, window_frames: 51, rel_thresh: 0.075, min_median: 50}
+  rescale:
+    low_pct: 1          # this percentile of the valid frames becomes 0
+    high_pct: 99        # and this one becomes 1
+    zero: percentile    # percentile | reference (0 = median during the reference pulse)
+
+wings:                  # Benifly table: one row per top-camera frame
+  suffix: _TopCamera.csv
+  camera: top           # the camera in baslerInfo the table belongs to
+  offset_rad: 3.1416    # wingbeat amplitude = left + right + offset
+  frame_base: auto      # number the table gives to the first video frame: auto | 0 | 1
+
+signals:
+  wbf_hz_per_volt: 100  # wingbeat frequency = volts x this
+  smooth_ms: 5          # moving average on the analyzer channels
+  grid_hz: 1000         # rate of <base>_combined.csv; null = the acquisition rate
+  max_gap_s: 0.5        # camera signals are not interpolated across a hole longer than this
+  power: {c_pro: 1.44e-7, c_ind: 10.5, scale: 3.3333333333333335}
+
+visual:                 # oscillating visual stimulus
+  y_frames: 8           # Y frames of the arena pattern (to decode arena_y)
+  velocity_window_s: 0.5
+  period_s: {4: 40, 5: 20, 6: 5, 8: 1}   # stimulus period by velocity-function id
+  reference: measured   # measured (from arena_y) | model
+  model_zero_s: 0       # a rising zero crossing of the modelled sine
+  min_fit: 0.5          # the sine fit must explain this share of the Y velocity to count as measured
+
+epochs:
+  opto: {pre_s: 5, post_s: 5, baseline_s: [-2, 0]}
+  cue: {pre_s: 5, post_s: 15, baseline_s: [-2, 0]}
+  cycles: auto          # auto = stimulus periods covered by the spiracle recording (all periods
+                        # when there is none); or [t0, t1] in seconds
+  windows: {}           # named absolute windows in seconds, e.g. {flight: [10, 70]}
+
+metrics:
+  min_finite: 0.9             # a cycle is usable when this share of its samples is finite
+  gate_var_explained: 0.05    # a response tracks the stimulus when the lock-in explains this much
+  peak_trough_pct: 10         # top / bottom share of samples for peak and trough
+
+summary:
+  unit: fly                   # what counts as one n: fly | trial
+  grid_hz: 100                # grid of the group traces
+  group_by: [experiment, genotype, stimulus_position, phantom_position, visual_stim_type, co2]
+  roles: [stimulus]           # which opto events 4A summarises
+  min_pairs: 5                # paired tests are left empty below this many pairs
+  compare: null               # paired comparison of two conditions, e.g.
+                              # {column: co2, a: "OFF", b: "ON", window: flight}
+
+plots:
+  ylim:
+    rescaled_intensity: [0, 1]
+    wingbeat_amplitude: [3.14, 6.28]
+    wingbeat_frequency: [100, 300]
+    inferred_flight_power: [0, 200]
+  stim_colors: {ChR: crimson, Chrimson: crimson, ACR: lightgreen, default: lightgray}

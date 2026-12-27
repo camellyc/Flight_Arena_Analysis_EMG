@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flightarena"
+version = "0.1.0"
+description = "Analysis pipeline for flight-arena sessions recorded with run_session_unified: wingbeat signals, optional spiracle imaging and wing tracking."
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "pandas", "matplotlib", "h5py", "pyyaml", "openpyxl"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["flightarena"]
+
+[tool.setuptools.package-data]
+flightarena = ["defaults.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
