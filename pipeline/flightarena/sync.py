@@ -4,9 +4,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from scipy.ndimage import median_filter
-from scipy.signal import butter, hilbert, sosfiltfilt
 
-from . import ttl
+from . import ttl, wingbeats
 from .session import Session, per_block
 
 EVENT_COLUMNS = ["event_id", "kind", "role", "block", "source", "onset_s", "offset_s",
@@ -174,10 +173,11 @@ def phantom_clock(sess: Session, cfg) -> str:
     return "fsync" if ph.get("mode") == "framesync" else "fixed_fps"
 
 
-def phantom_frames(sess: Session, cfg, n_frames=None) -> tuple[pd.DataFrame | None, dict]:
+def phantom_frames(sess: Session, cfg, n_frames=None, beats=None) -> tuple[pd.DataFrame | None, dict]:
     """Time of every saved Phantom frame. The number of saved frames is `n_frames` (a number, or
     {block: number}) or cfg.phantom.n_frames when given, else the count of saved files recorded in
-    the session, else an estimate from the Recording gate."""
+    the session, else an estimate from the Recording gate. With `beats` (the counted wingbeats), a
+    frame clock that runs once per wingbeat is checked against them."""
     clock = phantom_clock(sess, cfg)
     if clock == "none":
         return None, {"clock": "none"}
@@ -191,7 +191,8 @@ def phantom_frames(sess: Session, cfg, n_frames=None) -> tuple[pd.DataFrame | No
         saved = per_block(ph.get("file_count", np.nan), b)
         if m is None and np.isfinite(saved) and saved > 0:
             m, source = int(saved), "saved file count"
-        frames, rep = (_fsync_frames if clock == "fsync" else _fixed_fps_frames)(sess, cfg, b, None if m is None else int(m))
+        m = None if m is None else int(m)
+        frames, rep = _fsync_frames(sess, cfg, b, m, beats) if clock == "fsync" else _fixed_fps_frames(sess, cfg, b, m)
         rep.update(block=b, n_frames=len(frames), n_frames_source=source if m is not None else "Recording gate (estimate)")
         report["warnings"] += [f"block {b}: {w}" for w in rep.pop("warnings")]
         report["blocks"].append(rep)
@@ -207,7 +208,7 @@ def _times(sess, block) -> dict:
             "trigger": off + (get("trigger_sample_idx") - 1) / sess.fs}
 
 
-def _fsync_frames(sess, cfg, block, m):
+def _fsync_frames(sess, cfg, block, m, beats=None):
     """External frame clock: the saved frames are the last `m` clock edges up to the end of the
     recording (end-anchored), because the camera keeps the frames before its trigger."""
     fs, off, tm, warn = sess.fs, sess.block_offset(block), _times(sess, block), []
@@ -250,15 +251,12 @@ def _fsync_frames(sess, cfg, block, m):
         warn.append(f"{rep['post_trigger_edges']} clock edges after the trigger, but the camera was set to {int(pt)} post-trigger frames")
     frames = pd.DataFrame({"frame": np.arange(1, m + 1), "time_s": time, "block": block, "clock": "fsync",
                            "ifi_ms": np.concatenate(([np.nan], 1000 * ifi))})
-    if cfg.phantom.phase_check and sess.has(cfg.channels.hutchen) and m > 10:
-        phase, info = wingbeat_phase(sess.ch(cfg.channels.hutchen, block), fs, idx)
-        rep["wingbeat_phase"] = info
-        if phase is not None:
+    if cfg.phantom.phase_check and beats is not None and m > 10:
+        in_block = beats[beats["block"] == block]
+        phase, rep["wingbeat_phase"] = wingbeats.frame_phase(time, in_block)
+        if phase is not None:           # one frame per wingbeat: the clock can be checked beat by beat
             frames["wb_phase_deg"] = phase
-            if sess.has(cfg.channels.wbf):      # one frame per wingbeat: the frame rate is the wingbeat frequency
-                channel = float(sess.ch(cfg.channels.wbf, block)[idx[0]:idx[-1] + 1].mean() * cfg.signals.wbf_hz_per_volt)
-                rep["wbf_check"] = {"clock_rate_hz": rep["mean_rate_hz"], "wbf_channel_hz": channel,
-                                    "channel_over_clock": channel / rep["mean_rate_hz"]}
+            rep["clock_vs_wingbeats"] = wingbeats.clock_check(in_block, t)
     rep["warnings"] = warn
     return frames, rep
 
@@ -282,25 +280,6 @@ def _fixed_fps_frames(sess, cfg, block, m):
     rep["warnings"] = warn
     return pd.DataFrame({"frame": np.arange(1, m + 1), "time_s": time, "block": block, "clock": "fixed_fps",
                          "ifi_ms": np.concatenate(([np.nan], np.full(m - 1, 1000 / fps)))}), rep
-
-
-def wingbeat_phase(hutchen, fs: float, frame_idx) -> tuple[np.ndarray | None, dict]:
-    """Phase of the wingbeat (degrees from the mean phase) at every frame, from the oscillating
-    Hutchen signal. Returned only when the frame clock runs once per wingbeat."""
-    rate = (len(frame_idx) - 1) * fs / (frame_idx[-1] - frame_idx[0])
-    band = [0.5 * rate, min(1.5 * rate, 0.45 * fs)]
-    if band[0] >= band[1]:
-        return None, {"locked": False}
-    phase = np.unwrap(np.angle(hilbert(sosfiltfilt(butter(3, band, btype="band", fs=fs, output="sos"), hutchen))))
-    beats = (phase[frame_idx[-1]] - phase[frame_idx[0]]) / (2 * np.pi)
-    per_beat = (len(frame_idx) - 1) / beats if beats > 0 else np.nan
-    if not 0.9 < per_beat < 1.1:
-        return None, {"locked": False, "frames_per_wingbeat": float(per_beat)}
-    z = np.exp(1j * phase[frame_idx])
-    dev = np.degrees(np.angle(z / (z.mean() / abs(z.mean()))))
-    return dev, {"locked": True, "frames_per_wingbeat": float(per_beat),
-                 "circular_sd_deg": float(np.degrees(np.sqrt(-2 * np.log(abs(z.mean()))))),
-                 "share_beyond_30_deg": float(np.mean(np.abs(dev) > 30))}
 
 
 # ------------------------------------------------------------------------- Basler frames

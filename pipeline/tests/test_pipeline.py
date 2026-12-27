@@ -411,3 +411,86 @@ def test_led_monitor_disagreement_is_reported(make_run):
     assert "differs from stimTable by 20.0 ms" in sync.events(sess, cfg)[1]["warnings"][0]
     sess.data[led] = 0.0
     assert "no light on the LED monitor" in sync.events(sess, cfg)[1]["warnings"][0]
+
+
+# ================================================================== wingbeats counted from the Hutchen signals
+@pytest.fixture(scope="module")
+def stop(make_run):
+    """The fly stops flying from 14 to 16.5 s; the analyzer reads 1.3 % high and 0.1 s late."""
+    return make_run(dict(windows=((12.0, 17.0),), stops=((14.0, 16.5),), analyzer_gain=1.013, analyzer_lag_s=0.1, seed=2, **SHORT))
+
+
+def test_wingbeats_are_listed(stop):
+    beats, truth = stop.csv(1, "_wingbeats.csv"), stop.truth
+    assert beats.columns.tolist() == ["beat", "time_s", "block", "period_s", "frequency_hz", "amplitude_left_v", "amplitude_right_v", "regular", "flying"]
+    real = beats[beats.flying == 1]["time_s"].to_numpy()
+    true = truth["beat_times"]
+    true = true[(true > real[0] - 1e-3) & (true < real[-1] + 1e-3)]
+    np.testing.assert_allclose(real, true, atol=5e-4)                              # the same beats, each within 0.5 ms
+    assert np.median(np.abs(real - true)) < 2e-5                                   # (the largest error is the first beat after the stop)
+    block = stop.report(1)["wingbeats"]["blocks"][0]
+    assert block["n_stops"] == 1 and block["stops"][0] == pytest.approx([14.0, 16.5], abs=0.03)
+    assert block["share_flying"] == pytest.approx(1 - 2.5 / 30, abs=0.003) and block["wingbeats"] == len(real)
+    assert block["analyzer"]["analyzer_over_count"] == pytest.approx(1.013, abs=1e-3) and 50 <= block["analyzer"]["analyzer_lag_ms"] <= 130
+    clock = stop.report(1)["phantom"]["blocks"][0]["clock_vs_wingbeats"]            # the frame clock ran once per wingbeat
+    assert clock["wingbeats_without_pulse"] == 0 and clock["wingbeats_with_several_pulses"] == 0
+    assert clock["pulses_per_wingbeat"] == pytest.approx(1, abs=1e-3) and stop.report(1)["warnings"] == []
+
+
+def test_frequency_comes_from_the_counted_wingbeats(stop):
+    c, truth = stop.csv(2, "_combined.csv"), stop.truth
+    report = stop.report(2)
+    assert report["wingbeat_frequency_from"] == "hutchen" and report["share_flying"] == pytest.approx(1 - 2.5 / 30, abs=0.003)
+    assert any("not flying for 8." in w for w in report["warnings"])
+    true = np.interp(c["time_s"], truth["time"], np.nan_to_num(truth["frequency"]))
+    flight = (c.time_s < 13.9) | (c.time_s > 16.6)
+    np.testing.assert_array_equal(c["wingbeat_frequency"], c["wbf_hutchen"])
+    assert np.abs(c["wingbeat_frequency"] - true)[flight].max() < 0.3              # Hz, against the true frequency
+    quiet = (c.time_s > 14.03) & (c.time_s < 16.47)
+    assert c["wingbeat_frequency"][quiet].isna().all() and (c["flying"][quiet] == 0).all() and (c["flying"][flight] == 1).all()
+    assert c["inferred_flight_power"][quiet].isna().all()                          # no frequency, no power
+    assert c["wbf_analyzer"].notna().all() and (c["wbf_analyzer"] / c["wbf_hutchen"])[(c.time_s > 5) & (c.time_s < 11)].mean() == pytest.approx(1.013, abs=2e-3)
+    assert c["wba_v"][quiet].notna().all()                                         # the flag only marks, unless asked to blank
+    # the frame clock is silent while the wings are: no frames, and no aperture drawn across the hole
+    frames = stop.csv(1, "_frames_phantom.csv")
+    assert not frames["time_s"].between(14.05, 16.45).any() and c["rescaled_intensity"][quiet].isna().all()
+
+
+def test_too_little_flight_can_leave_an_epoch_out(stop):
+    report = stop.report(3)
+    assert report["share_flying"]["opto1"] == pytest.approx(1 - 2.5 / 15, abs=0.01) and report["left_out"] == []      # 15 s epoch, 2.5 s stop
+    assert "flying" in stop.csv(3, "_epochs.csv")
+    stop.config["epochs"] = {"min_flying": 0.9}
+    stop.config["signals"] = {"blank_not_flying": True}
+    try:
+        status = stop.run()
+        assert status.iloc[0].tolist() == [stop.base, "ok", "ok, 1 warning(s)", "ok, 2 warning(s)"]
+        report = stop.report(3)
+        assert report["left_out"] == [{"epoch_id": "opto1", "share_flying": pytest.approx(1 - 2.5 / 15, abs=0.01)}] and report["epochs"] == {}
+        assert any("1 epoch(s) left out" in w for w in report["warnings"])
+        c = stop.csv(2, "_combined.csv")
+        quiet = (c.time_s > 14.03) & (c.time_s < 16.47)
+        assert c["wba_v"][quiet].isna().all() and c["wingbeat_amplitude"][quiet].isna().all() and c["wba_v"][~quiet & (c.time_s < 13.9)].notna().all()
+    finally:
+        del stop.config["epochs"], stop.config["signals"]
+        stop.run()
+
+
+def test_the_analyzer_can_still_be_the_source(stop):
+    stop.config["signals"] = {"wbf_source": "analyzer"}
+    try:
+        assert stop.run().iloc[0].tolist()[:3] == [stop.base, "ok", "ok, 1 warning(s)"]        # step 1 lists signals among its settings
+        c = stop.csv(2, "_combined.csv")
+        np.testing.assert_array_equal(c["wingbeat_frequency"], c["wbf_analyzer"])
+        assert c["wingbeat_frequency"].notna().all() and stop.report(2)["wingbeat_frequency_from"] == "analyzer"
+        assert "wbf_hutchen" in c and (c["flying"] == 0).any()                                   # the count and the flag are still there
+        stop.config["channels"] = {"hutchen": []}                                                  # a recording without Hutchen channels
+        stop.run()
+        c = stop.csv(2, "_combined.csv")
+        assert "wbf_hutchen" not in c and "flying" not in c and not stop.path(1, "_wingbeats.csv").exists()
+        stop.config["signals"] = {"wbf_source": "hutchen"}
+        with pytest.raises(ValueError, match="no wingbeats were counted"):
+            stop.run()
+    finally:
+        stop.config.pop("signals", None), stop.config.pop("channels", None)
+        stop.run()

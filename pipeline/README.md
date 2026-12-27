@@ -19,7 +19,7 @@ report. You can stop after any step, look, and carry on.
 | Step | Reads | Writes (under `out_dir`) |
 |---|---|---|
 | 0 index | the folder of `<base>.mat` | `0_manifest.csv`: one row per session; you edit `include` |
-| 1 sync | `<base>.mat` | `1_sync/`: stimulus events, the time of every Phantom and Basler frame |
+| 1 sync | `<base>.mat` | `1_sync/`: stimulus events, every wingbeat, the time of every Phantom and Basler frame |
 | 2 signals | step 1, `<base>.mat`, the ImageJ and Benifly tables | `2_signals/`: frame tables with times, and every signal on one time grid |
 | 3 epochs | step 2 and the events | `3_epochs/`: the stretches around stimuli, stimulus cycles and named windows, and what was measured on each |
 | 4 summary | step 3 of every included session | `4_summary/<group>/`: mean ± SEM traces, tables, statistics, figures |
@@ -57,8 +57,9 @@ Python or a notebook: `flightarena.run("my_config.yaml", steps=(1, 2, 3))`. Two 
 `notebooks/`: `run_pipeline.ipynb` (one cell per step, shows the check figures) and
 `inspect_session.ipynb` (raw channels of one session in any time window).
 
-A step is skipped when it already ran with the same settings on the same input files. Change a
-setting or replace a table and only the steps that depend on it run again.
+A step is skipped when it already ran with the same settings on the same input files, with the
+same version of this package. Change a setting or replace a table and only the steps that depend
+on it run again.
 
 ## What a session needs
 
@@ -82,6 +83,7 @@ out_dir/
   0_manifest.csv            sessions, metadata, what was acquired, problems, include
   status.csv, errors.log    what the last run did; tracebacks of failed sessions
   1_sync/<base>_events.csv           every stimulus, cue and stimulus cycle
+         <base>_wingbeats.csv        every wingbeat: time_s, period_s, frequency_hz, swing per wing, flying
          <base>_frames_phantom.csv   frame, time_s, block, clock, ifi_ms, wb_phase_deg
          <base>_frames_basler.csv    frame, time_s, block
          <base>_sync.json, _sync.png counts, checks, warnings; one page to check timing by eye
@@ -98,8 +100,9 @@ out_dir/
 `<base>_combined.csv` keeps the column names of the old pipeline: `time_s`,
 `rescaled_intensity` (spiracle aperture, 0-1), `wingbeat_amplitude` (rad, from the camera),
 `wingbeat_frequency` (Hz), `inferred_flight_power` (W/kg), `stimulus_sine`; and adds `block`,
-`wba_left_v`, `wba_right_v`, `wba_v` (analyzer amplitudes, V), `opto_on`, `arena_x`,
-`stimulus_velocity`. Camera columns are empty outside what the camera recorded.
+`wba_left_v`, `wba_right_v`, `wba_v` (analyzer amplitudes, V), `opto_on`, `flying`, `arena_x`,
+`stimulus_velocity`, and both versions of the wingbeat frequency (`wbf_hutchen`, `wbf_analyzer`).
+Camera columns are empty outside what the camera recorded.
 
 **Events** (`_events.csv`) have a `kind` (`opto`, `cue`, `visual_cycle`) and a `role`. Opto
 events come from `stimTable` (windows, randomized pulses and shams alike), in one clock across
@@ -121,6 +124,47 @@ mean) and `wba_pct` (analyzer amplitude as % of its baseline mean).
 | one stimulus cycle | `R`, `var_explained`, `phi_rad`, `phi_deg`, `delay_s`, `xcorr_delay_s`, `xcorr_peak`, `R_2f`, `P2f_over_Pf`, `usable`, `finite_fraction` |
 | `trial` (its cycles combined) | `delay_s`, `phi_*`, `var_explained`, `tracking`, `rise_time_10_90_s`, `fall_time_90_10_s`, `dt_rise_50_s`, `dt_fall_50_s`, `n`, `n_with_phase`, ... |
 | a window (`all_cycles`, `first_cycle`, `last_cycle`, or one you name) | `mean`, `top_mean`, `bottom_mean`, `swing`, `r_vs_spiracle`, `r_vs_stimulus` |
+
+### Wingbeat frequency and flight
+
+Both come from the raw Hutchen signals (one per wing), not from the analyzer's outputs.
+
+**Counting.** The two Hutchen signals are added and filtered down to their fundamental; every
+upward zero crossing of it is one wingbeat, listed in `<base>_wingbeats.csv` with its time,
+period and the swing (peak to peak, volts) of each wing. The filter follows the wingbeat
+frequency anywhere between 30 and 420 Hz (`wingbeats.range_hz`), so a slow wingbeat is counted
+like a fast one. The few beats within about 25 ms of the start and end of a recording are not
+listed, because the filter cannot place them well.
+
+**Frequency.** `wingbeat_frequency` = 5 beats divided by the time they took, centred
+(`wingbeats.frequency_beats`; 1 gives every single beat). `signals.wbf_source: analyzer` uses
+the analyzer instead (volts × 100, 5 ms average). Both are always in the combined table, as
+`wbf_hutchen` and `wbf_analyzer`, so they can be compared; flight power and everything after
+step 2 use `wingbeat_frequency`.
+
+**Flying.** A counted beat is flight when
+- its period differs from the beat before it by at most 20 % (`flying.max_period_change`), and
+- it swings far enough on **either** wing: at least 15 % of that wing's usual swing in the session
+  and at least 0.5 V (`flying.min_amplitude`, `flying.min_amplitude_v`). The wings beat together,
+  so a weak signal on one side is not a stop; `flying.wings: both` asks for it on both sides.
+
+Flight is a stretch of such beats lasting at least 0.1 s; an interruption shorter than 0.05 s is
+not a stop. There is no lower limit on frequency beyond the range above, and a smaller swing
+alone does not end flight. The voltage floor is what keeps out mains hum, which is as regular as
+a wingbeat. `flying` is 1 or 0 in the combined table and in every epoch; `wingbeat_frequency`
+from the Hutchen signals is empty while the fly is not flying. Stops are hatched on the step-2
+figure and listed in `_sync.json`, with how close the session came to each threshold
+(`smallest_amplitude_of_reference`, `largest_period_change`).
+
+The flag only marks. Two settings act on it: `signals.blank_not_flying: true` empties the
+amplitude and power columns during stops, and `epochs.min_flying: 0.9` leaves out any epoch or
+stimulus cycle in which the fly flew for less than 90 % of the time (they are named in
+`_epochs.json`). When a wing-tracking table brings its own verdict, a frame will count as flying
+only if both agree.
+
+**Checks in `_sync.json`.** For a frame clock that fires once per wingbeat: how many counted
+beats got no pulse or several, and the delay of the pulse. For the analyzer: its reading over
+the count, and how late it follows.
 
 ### Step 4
 
@@ -147,7 +191,8 @@ pairs (5) upward; the descriptive columns always are.
 | No Phantom, or no ImageJ table | analyzer signals only; no aperture column |
 | No Benifly table | no camera amplitude, no flight power; the analyzer amplitude still gives % change |
 | Phantom on an external frame clock (`framesync`), regular or once per wingbeat | frame time = its clock edge; the saved frames are the last edges up to the end of the recording, because the camera keeps what came before its trigger |
-| Clock once per wingbeat | additionally: the wingbeat phase of every frame (from the Hutchen signal), and the analyzer's frequency reading against the frame rate |
+| Clock once per wingbeat | additionally: the wingbeat phase of every frame, and a check of every clock pulse against the counted wingbeats |
+| The fly stops flying | the stop is found from the Hutchen signals and marked (`flying` = 0); wingbeat frequency and flight power are empty there; a wingbeat-driven Phantom clock gives no frames, and the aperture is not drawn across the hole |
 | Phantom on its internal clock (`fixed_fps`) | frame times counted from the trigger at the nominal rate; uncertain by one frame, and the report says so |
 | Opto windows, randomized pulses, shams, several per trial | every one is an event with its own epoch; summaries are per duration and amplitude, shams separately |
 | A closing pulse at the end of the recording | role `reference`: kept out of the stimulus summaries; can set the zero of the aperture scale (`spiracle.rescale.zero: reference`) |
@@ -170,7 +215,12 @@ The ones most likely to be changed:
 | `spiracle.rescale.zero` | `percentile` | what aperture 0 means: the 1st percentile, or the `reference` pulse |
 | `signals.grid_hz` | 1000 | rate of `_combined.csv`; `null` keeps the acquisition rate |
 | `signals.max_gap_s` | 0.5 | a hole in a camera signal longer than this is left empty, not bridged |
-| `signals.wbf_hz_per_volt` | 100 | wingbeat frequency per volt of the analyzer |
+| `signals.wbf_source` | `hutchen` | wingbeat frequency from the counted wingbeats, or from the `analyzer` |
+| `wingbeats.frequency_beats` | 5 | beats per frequency value |
+| `flying.max_period_change`, `min_amplitude`, `min_amplitude_v`, `wings` | 0.2, 0.15, 0.5 V, `either` | what counts as flight (see above) |
+| `signals.blank_not_flying` | false | empty the amplitude and power columns while the fly is not flying |
+| `epochs.min_flying` | 0 | leave out epochs and cycles with less flight than this share |
+| `signals.wbf_hz_per_volt` | 100 | analyzer only: wingbeat frequency per volt |
 | `epochs.opto` | 5 s before to 5 s after, baseline −2 to 0 s | window around each stimulus |
 | `epochs.cycles` | `auto` | which stimulus periods to analyse; or `[t0, t1]` |
 | `epochs.windows` | none | named windows, e.g. `{flight: [10, 70]}` |
@@ -195,7 +245,7 @@ Carried over from the earlier notebooks unchanged, and tested against their code
 | Quantity | Definition |
 |---|---|
 | TTL edge | sample at or above 1.5 V whose predecessor was below; an edge within 2 ms of the last kept one is dropped (for frame clocks: never more than half the clock period) |
-| Wingbeat frequency | analyzer volts × 100, 5 ms moving average |
+| Wingbeat frequency from the analyzer (`wbf_analyzer`) | analyzer volts × 100, 5 ms moving average |
 | Occluded frame | raw ROI or raw reference deviates by more than 7.5 % from its centred 51-frame rolling median (medians below 50 not tested); the frame's aperture is dropped |
 | Spiracle aperture | `(ratio − p1) / (p99 − p1)` over the valid frames of the recording, not clipped |
 | Camera wing amplitude | `LeftWing + RightWing + 3.1416` rad |
@@ -217,7 +267,9 @@ Carried over from the earlier notebooks unchanged, and tested against their code
 Agreed in the plan (`docs/pipeline_plan.md`, section 6):
 
 1. Stimulus times come from `stimTable`, checked against the LED monitor; every event is analysed.
-2. Wingbeat frequency is the full-rate analyzer channel, smoothed over 5 ms, for the whole trial.
+2. Wingbeat frequency covers the whole trial. Since version 0.2 it is counted from the raw
+   Hutchen signals by default (see "Wingbeat frequency and flight"); the analyzer reading, at
+   full rate and smoothed over 5 ms, remains available.
 3. The combined table is at 1 kHz instead of 20 kHz. The `.mat` keeps the acquisition rate,
    and the EMG channel is never resampled by the pipeline.
 4. Signals cover the whole recording, not only the Phantom window.
@@ -248,22 +300,37 @@ Found while building, and worth knowing:
 
 ## What has been checked, and what has not
 
-- `tests/` (81 tests, about 100 s): every carried-over calculation against the code of the
-  earlier notebooks; and the whole pipeline on synthetic sessions with known answers. Frame times
-  are recovered exactly, response delays to within 10 ms, for a wingbeat-locked clock, a regular
-  clock, a fixed frame rate, several blocks, no cameras, missing tables, a reference pulse, cue
-  beeps and an oscillating stimulus.
+- `tests/` (102 tests, about two and a half minutes): every carried-over calculation
+  against the code of the earlier notebooks; and the whole pipeline on synthetic sessions with
+  known answers. Frame times are recovered exactly, response delays to within 10 ms, for a
+  wingbeat-locked clock, a regular clock, a fixed frame rate, several blocks, no cameras, missing
+  tables, a reference pulse, cue beeps and an oscillating stimulus. Wingbeats are counted without
+  a miss while the frequency sweeps between 45 and 250 Hz with harmonics stronger than in real
+  signals; artificial flight stops are found to within 30 ms.
 - Two real sessions (80 s, wingbeat-locked Phantom clock, both Basler cameras): steps 0 and 1 on
   the real files. Events agree with the LED monitor to one sample; the saved frame count equals
   what the Recording gate holds; exactly as many clock edges follow the trigger as the camera
-  was set to keep.
+  was set to keep. Every counted wingbeat has exactly one frame-clock pulse, 1.3 ms later, except
+  one beat in one session that the analyzer's trigger missed. Both sessions come out as flight
+  throughout.
 
 Not yet checked on real data:
 
 - **Real ImageJ and Benifly tables.** None existed for the two sessions, so steps 2-4 ran there
   on stand-in tables. The column layout and Benifly's frame numbering (from 0 or from 1, detected
   from the table) are as described to me, not as seen in a file.
+- **A real flight stop.** Neither session has one, so the flight thresholds above are first
+  guesses, tried only on artificial stops.
 - A real oscillating-stimulus session, a fixed-frame-rate session, a session with several blocks.
+
+Still needed to finish checking (to be supplied from the rig, in no particular order):
+
+1. One real `<base>_PhantomCamera.xlsx` and `<base>_TopCamera.csv`, to run steps 2-4 on real tables.
+2. How the Benifly output marks a frame it considers not flying (empty angles, a column of its
+   own, something else), so that its verdict can be combined with the Hutchen one.
+3. A session with a real flight stop, to set the flight thresholds.
+4. Later: a session with an oscillating visual stimulus, one with the Phantom at a fixed frame
+   rate, and one with an EMG electrode.
 
 Known limits:
 
@@ -271,10 +338,10 @@ Known limits:
   not recorded. Frames of block 1 are exact; later blocks are placed to within a frame or two
   and the session is flagged. Storing each camera's `FramesAcquired` at every block boundary in
   `run_session_unified.m` would remove this.
-- In the two real sessions the analyzer's frequency reading (volts × 100) was 1.3 % above the
-  wingbeat rate counted from the frame clock (`wbf_check` in `_sync.json` reports it for every
-  such session). The default factor stays 100, as before; `signals.wbf_hz_per_volt: 98.7` would
-  correct it if that holds across your sessions.
+- In the two real sessions the analyzer's frequency output read 1.3 % above the counted
+  wingbeat frequency and followed it about 0.13 s late, like a slow analog filter, with larger
+  excursions when the frequency changed fast. This is why the count is the default source;
+  `_sync.json` reports both numbers for every session.
 - The analyzer amplitude channels exceeded the nominal 10 V input range in up to about 1 % of
   the samples of those sessions and clip near 10.9 V.
 
@@ -284,6 +351,7 @@ Known limits:
 |---|---|
 | how the `.mat` is read, channel access | `session.py` |
 | events, frame times, visual-stimulus decoding | `sync.py`, `ttl.py` |
+| counting wingbeats, what counts as flight | `wingbeats.py` |
 | reading the ImageJ / Benifly tables, occlusion, rescaling | `streams.py` |
 | what goes into the combined table; the power model | `signals.py` |
 | which epochs are cut and what is measured on them | `epochs.py`, `metrics.py` |

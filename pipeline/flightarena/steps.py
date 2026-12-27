@@ -11,14 +11,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import plots, sync
+from . import plots, sync, wingbeats
 from .config import Config, load_config, with_overrides
 from .session import Session, per_block
 
 FOLDERS = {1: "1_sync", 2: "2_signals", 3: "3_epochs", 4: "4_summary"}
 NAMES = {1: "sync", 2: "signals", 3: "epochs"}
 # The settings each step reads. A step runs again when one of them, or one of its input files, changes.
-SETTINGS = {1: ["channels", "ttl", "events", "phantom", "visual", "wings", "signals"],
+SETTINGS = {1: ["channels", "ttl", "events", "phantom", "visual", "wings", "signals", "wingbeats", "flying"],
             2: ["channels", "spiracle", "wings", "signals", "visual"],
             3: ["epochs", "metrics"]}
 USER_COLUMNS = ["include", "exclude_reason"]
@@ -72,21 +72,22 @@ def _clean(obj):
 
 
 def depends_on(cfg, step: int, base: str) -> dict:
-    """What the result of a step depends on: its settings, and the size and time stamp of its inputs."""
+    """What the result of a step depends on: the version of this package, the step's settings, and
+    the size and time stamp of its inputs."""
+    from . import __version__
     files = {f.name: [f.stat().st_size, f.stat().st_mtime_ns] if f.exists() else None for f in inputs(cfg, step, base)}
-    return _clean({"settings": {k: cfg[k] for k in SETTINGS[step]}, "inputs": files})
+    return _clean({"flightarena": __version__, "settings": {k: cfg[k] for k in SETTINGS[step]}, "inputs": files})
 
 
 def write_report(cfg, step: int, base: str, **content) -> None:
     """<base>_<step>.json: what the step found, and what it depended on."""
-    from . import __version__
-    report = {"created": datetime.datetime.now().isoformat(timespec="seconds"), "flightarena": __version__, "step": step,
-              "base": base, **_clean(content), "depends_on": depends_on(cfg, step, base)}
+    report = {"created": datetime.datetime.now().isoformat(timespec="seconds"), "step": step, "base": base,
+              **_clean(content), "depends_on": depends_on(cfg, step, base)}
     out_path(cfg, step, base, f"_{NAMES[step]}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
 
 
 def is_current(cfg, step: int, base: str) -> bool:
-    """True when the step has already run with the same settings on the same input files."""
+    """True when the step has already run with this version, the same settings and the same input files."""
     report = out_path(cfg, step, base, f"_{NAMES[step]}.json")
     try:
         return json.loads(report.read_text(encoding="utf-8")).get("depends_on") == depends_on(cfg, step, base)
@@ -171,21 +172,27 @@ def read_manifest(cfg) -> pd.DataFrame:
 
 # ------------------------------------------------------------------------------- step 1
 def step1_sync(cfg, base: str) -> dict:
-    """Events and frame times of one session -> 1_sync/. Reads only the session file."""
+    """Events, wingbeats and frame times of one session -> 1_sync/. Reads only the session file."""
     sess = Session.load(Path(cfg.data_dir) / f"{base}.mat")
     events, ev_report = sync.events(sess, cfg)
-    phantom, ph_report = sync.phantom_frames(sess, cfg)
+    beats, wb_report = wingbeats.detect(sess, cfg)
+    if beats is not None and sess.has(cfg.channels.wbf):        # what the analyzer reads against the counted beats
+        for info in wb_report["blocks"]:
+            b = info["block"]
+            info["analyzer"] = wingbeats.analyzer_check(sess.ch(cfg.channels.wbf, b) * cfg.signals.wbf_hz_per_volt, sess.fs,
+                                                        beats[beats["block"] == b], cfg.wingbeats.frequency_beats, sess.block_offset(b))
+    phantom, ph_report = sync.phantom_frames(sess, cfg, beats=beats)
     basler, bs_report = sync.basler_frames(sess, cfg)
     events.to_csv(out_path(cfg, 1, base, "_events.csv"), index=False, float_format="%.9g")
-    for table, name in ((phantom, "_frames_phantom.csv"), (basler, "_frames_basler.csv")):
+    for table, name in ((beats, "_wingbeats.csv"), (phantom, "_frames_phantom.csv"), (basler, "_frames_basler.csv")):
         path = out_path(cfg, 1, base, name)
         if table is not None:
             table.to_csv(path, index=False, float_format="%.9g")
         elif path.exists():
             path.unlink()
-    warnings = ev_report["warnings"] + ph_report.get("warnings", []) + bs_report.get("warnings", [])
-    plots.sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, out_path(cfg, 1, base, "_sync"), warnings)
-    write_report(cfg, 1, base, events=ev_report, phantom=ph_report, basler=bs_report, warnings=warnings)
+    warnings = ev_report["warnings"] + wb_report.get("warnings", []) + ph_report.get("warnings", []) + bs_report.get("warnings", [])
+    plots.sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, out_path(cfg, 1, base, "_sync"), warnings, wb_report, beats)
+    write_report(cfg, 1, base, events=ev_report, wingbeats=wb_report, phantom=ph_report, basler=bs_report, warnings=warnings)
     return {"warnings": warnings}
 
 
@@ -197,7 +204,7 @@ def step2_signals(cfg, base: str) -> dict:
     sync_report = json.loads(out_path(cfg, 1, base, "_sync.json").read_text(encoding="utf-8"))
     events = pd.read_csv(out_path(cfg, 1, base, "_events.csv"))
     read = lambda name: pd.read_csv(f) if (f := out_path(cfg, 1, base, name)).exists() else None
-    phantom, basler = read("_frames_phantom.csv"), read("_frames_basler.csv")
+    phantom, basler, beats = read("_frames_phantom.csv"), read("_frames_basler.csv"), read("_wingbeats.csv")
     report, warnings, spiracle, wings = {}, [], None, None
 
     tables = {b: f for b, f in spiracle_tables(cfg, sess).items() if f.exists()}
@@ -225,8 +232,13 @@ def step2_signals(cfg, base: str) -> dict:
     for name, table in (("_spiracle_frames.csv", spiracle), ("_wing_frames.csv", wings)):     # nothing stale left behind
         if table is None and (stale := out_path(cfg, 2, base, name)).exists():
             stale.unlink()
-    combined = signals.combined_table(sess, cfg, events, spiracle, wings, sync_report["events"]["visual"])
+    combined = signals.combined_table(sess, cfg, events, spiracle, wings, sync_report["events"]["visual"], beats)
     combined.to_csv(out_path(cfg, 2, base, "_combined.csv"), index=False, float_format="%.8g")
+    report["wingbeat_frequency_from"] = cfg.signals.wbf_source
+    if "flying" in combined:
+        report["share_flying"] = float(combined["flying"].mean())
+        if report["share_flying"] < 1:
+            warnings.append(f"the fly was not flying for {100 * (1 - report['share_flying']):.1f} % of the recording")
     plots.combined_figure(combined, events, spiracle, out_path(cfg, 2, base, "_combined"), base)
     write_report(cfg, 2, base, columns=list(combined.columns), grid_hz=cfg.signals.grid_hz or sess.fs, warnings=warnings, **report)
     return {"warnings": warnings}
@@ -238,14 +250,17 @@ def step3_epochs(cfg, base: str) -> dict:
     from . import epochs
     combined = pd.read_csv(out_path(cfg, 2, base, "_combined.csv"))
     events = pd.read_csv(out_path(cfg, 1, base, "_events.csv"))
-    table, measured = epochs.build(combined, events, cfg)
+    table, measured, flight = epochs.build(combined, events, cfg)
     table.to_csv(out_path(cfg, 3, base, "_epochs.csv"), index=False, float_format="%.8g")
     measured.to_csv(out_path(cfg, 3, base, "_epoch_metrics.csv"), index=False, float_format="%.8g")
     counts = table.groupby("kind")["epoch_id"].nunique().to_dict()
     warnings = [] if counts else ["no epochs: the session has no opto event, cue, visual cycle or named window"]
+    if flight["left_out"]:
+        warnings.append(f"{len(flight['left_out'])} epoch(s) left out, the fly flew for less than {cfg.epochs.min_flying:g} of them: "
+                        + ", ".join(e["epoch_id"] for e in flight["left_out"]))
     if counts:
         plots.epochs_figure(table, events, out_path(cfg, 3, base, "_epochs"), base)
-    write_report(cfg, 3, base, epochs=counts, warnings=warnings)
+    write_report(cfg, 3, base, epochs=counts, warnings=warnings, **flight)
     return {"warnings": warnings}
 
 

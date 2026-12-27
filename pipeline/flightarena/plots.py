@@ -55,7 +55,7 @@ def shade_events(ax, events, t0=0.0) -> None:
 
 
 # ------------------------------------------------------------------------------- step 1
-def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, warnings=()) -> None:
+def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, warnings=(), wb_report=None, beats=None) -> None:
     """One page to check the timing of a session by eye."""
     set_style()
     fig, ax = plt.subplots(2, 3, figsize=(17, 8))
@@ -63,12 +63,17 @@ def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, 
     step = max(1, int(fs / 200))
     a = ax[0, 0]
     if sess.has(cfg.channels.wbf):
-        a.plot(t[::step], sess.ch(cfg.channels.wbf)[::step] * cfg.signals.wbf_hz_per_volt, lw=0.6, color=color_of("wingbeat_frequency"))
+        a.plot(t[::step], sess.ch(cfg.channels.wbf)[::step] * cfg.signals.wbf_hz_per_volt, lw=0.6, color="0.65", label="analyzer")
+    if beats is not None:
+        flight = beats[beats["flying"] == 1]
+        a.plot(flight["time_s"], flight["frequency_hz"].rolling(5, center=True, min_periods=1).mean(), lw=0.6,
+               color=color_of("wingbeat_frequency"), label="counted wingbeats")
     shade_events(a, events)
     for b in range(2, sess.n_blocks + 1):
         a.axvline(sess.block_offset(b), color="0.5", ls=":", lw=0.8)
     a.set(xlabel="s", ylabel="Hz")
     a.set_title("Wingbeat frequency; red: stimulus, grey: reference, blue: Phantom", fontsize=9)
+    a.legend(fontsize=7, loc="lower left")
     blocks = ph_report.get("blocks", [])
     for rep in blocks:
         a.axvspan(rep["first_frame_s"], rep["last_frame_s"], color="C0", alpha=0.08, lw=0)
@@ -118,8 +123,16 @@ def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, 
         if "post_trigger_edges" in rep:
             lines += [f"  edges after trigger: {rep['post_trigger_edges']} (camera: {rep['post_trigger_frames_camera']})",
                       f"  doubled / skipped pulses: {rep['doubled_pulses']} / {rep['skipped_pulses']}"]
-        if "wbf_check" in rep:
-            lines.append(f"  analyzer WBF / frame-clock rate: {rep['wbf_check']['channel_over_clock']:.4f}")
+        check = rep.get("clock_vs_wingbeats")
+        if check:
+            lines.append(f"  wingbeats without a clock pulse: {check['wingbeats_without_pulse']} of {check['wingbeats_compared']}")
+    for info in (wb_report or {}).get("blocks", []):
+        lines += ["", f"Wingbeats block {info['block']}: {info['wingbeats']} counted,",
+                  f"  flying {100 * info['share_flying']:.1f} % of the time, {info['n_stops']} stop(s)"]
+        analyzer = info.get("analyzer") or {}
+        if analyzer:
+            lag = analyzer["analyzer_lag_ms"]
+            lines.append(f"  analyzer reads x {analyzer['analyzer_over_count']:.4f}" + ("" if lag is None else f", {lag} ms late"))
     if bs_report:
         lines += ["", f"Basler ({bs_report['camera']}): {bs_report['n_trigger_edges']} trigger edges,",
                   f"  {bs_report['n_video_frames']} video frames, status: {bs_report['status']}"]
@@ -133,13 +146,22 @@ def sync_figure(sess, cfg, events, phantom, ph_report, basler, bs_report, path, 
 
 # ------------------------------------------------------------------------------- step 2
 def combined_figure(combined, events, spiracle, path, title="") -> None:
-    """Every signal of a session against time, stimuli shaded; occluded frames marked."""
+    """Every signal of a session against time, stimuli shaded; occluded frames and stretches
+    without flight (hatched) marked."""
     set_style()
     columns = [c for c in list(SIGNALS) + ["stimulus_velocity"] if c in combined and combined[c].notna().any()]
     fig, axes = plt.subplots(len(columns), 1, figsize=(14, 2.2 * len(columns) + 0.6), sharex=True, squeeze=False)
+    stops = []
+    if "flying" in combined:
+        d = np.diff(np.concatenate(([0], (combined["flying"].to_numpy() == 0).astype(int), [0])))
+        time = combined["time_s"].to_numpy()
+        stops = [(time[a], time[b - 1]) for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))]
+        title += f"   (not flying: {100 * (combined['flying'] == 0).mean():.1f} % of the time, hatched)" if stops else ""
     for ax, column in zip(axes[:, 0], columns):
         ax.plot(combined["time_s"], combined[column], lw=0.7, color=color_of(column))
         shade_events(ax, events)
+        for start, stop in stops:
+            ax.axvspan(start, stop, facecolor="none", edgecolor="0.55", hatch="////", lw=0)
         ax.set_ylabel(label_of(column) if column in SIGNALS else "Stimulus velocity (frames/s)", fontsize=8)
         if column == "rescaled_intensity" and spiracle is not None:
             hidden = spiracle[spiracle["occluded"] == 1]

@@ -16,7 +16,7 @@ from . import metrics
 
 SIGNALS = ["rescaled_intensity", "wingbeat_amplitude", "wingbeat_frequency", "inferred_flight_power", "wba_v"]
 SPIRACLE = "rescaled_intensity"
-HELD = ["block", "opto_on"]          # columns that step: never interpolated
+HELD = ["block", "opto_on", "flying", "flying_hutchen", "flying_benifly"]      # columns that step: never interpolated
 
 
 def present(table: pd.DataFrame) -> list[str]:
@@ -54,19 +54,28 @@ def phase_trace(cycle: pd.DataFrame, signal: str, phase_t) -> np.ndarray:
     return np.interp(phase_t, cycle["t_rel_s"], cycle[signal])
 
 
+def flown(epoch: pd.DataFrame) -> float:
+    """Share of an epoch during which the fly was flying (1 when that is not known)."""
+    return float(epoch["flying"].mean()) if "flying" in epoch and len(epoch) else 1.0
+
+
 def _rows(epoch_id, kind, label, signal, values: dict) -> list[dict]:
     return [{"epoch_id": epoch_id, "kind": kind, "label": label, "signal": signal, "metric": m, "value": v} for m, v in values.items()]
 
 
-def event_epochs(combined, events, cfg) -> tuple[list, list]:
+def event_epochs(combined, events, cfg, left_out: list) -> tuple[list, list]:
     """Windows around opto events and cue beeps, with the wingbeat signals normalised to baseline:
-    delta_wbf = frequency - baseline mean, wba_pct = analyzer amplitude as % of its baseline mean."""
+    delta_wbf = frequency - baseline mean, wba_pct = analyzer amplitude as % of its baseline mean.
+    An epoch with too little flight (cfg.epochs.min_flying) is noted in `left_out` and not kept."""
     parts, rows = [], []
     for ev in events[events["kind"].isin(["opto", "cue"])].itertuples():
         e = cfg.epochs[ev.kind]
         ep = cut(combined[combined["block"] == ev.block], ev.onset_s - e["pre_s"], ev.offset_s + e["post_s"], ev.onset_s,
                  epoch_id=f"{ev.kind}{ev.event_id}", kind=ev.kind, label=ev.role, event_id=ev.event_id)
         if ep.empty:
+            continue
+        if flown(ep) < cfg.epochs.min_flying:
+            left_out.append({"epoch_id": ep["epoch_id"].iat[0], "share_flying": flown(ep)})
             continue
         duration = ev.offset_s - ev.onset_s
         base = (ep["t_rel_s"] >= e["baseline_s"][0]) & (ep["t_rel_s"] < e["baseline_s"][1])
@@ -115,9 +124,10 @@ def window_metrics(win, cfg) -> dict[str, dict]:
     return out
 
 
-def cycle_epochs(combined, events, cfg) -> tuple[list, list]:
+def cycle_epochs(combined, events, cfg, left_out: list) -> tuple[list, list]:
     """Stimulus cycles with their lock-in numbers, the trial-level summary of each signal, and the
-    windows spanning all cycles, the first and the last."""
+    windows spanning all cycles, the first and the last. A cycle with too little flight
+    (cfg.epochs.min_flying) is noted in `left_out` and takes no part in any of them."""
     cycles = chosen_cycles(combined, events, cfg)
     if cycles.empty:
         return [], []
@@ -126,11 +136,16 @@ def cycle_epochs(combined, events, cfg) -> tuple[list, list]:
     for k, c in enumerate(cycles.itertuples(), start=1):
         ep = cut(combined[combined["block"] == c.block], c.onset_s, c.offset_s, c.onset_s,
                  epoch_id=f"cycle{k}", kind="cycle", label=c.source, event_id=c.event_id)
+        if flown(ep) < cfg.epochs.min_flying:
+            left_out.append({"epoch_id": f"cycle{k}", "share_flying": flown(ep)})
+            continue
         for signal in present(combined):
             m = metrics.cycle_metrics(ep["t_rel_s"], ep[signal], period, cfg.metrics.min_finite)
             per_cycle.setdefault(signal, []).append((m, ep[signal].to_numpy()))
             rows += _rows(f"cycle{k}", "cycle", c.source, signal, m)
         parts.append(ep)
+    if not parts:
+        return [], []
     phase_t = parts[0]["t_rel_s"].to_numpy()        # every cycle is on this grid
     for signal, items in per_cycle.items():      # the cycles of this trial, combined
         trial, _ = metrics.aggregate(pd.DataFrame([m for m, _ in items]), [tr for _, tr in items], phase_t, period,
@@ -156,13 +171,16 @@ def named_windows(combined, cfg) -> tuple[list, list]:
     return parts, rows
 
 
-def build(combined, events, cfg) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """All epochs of a session as one long table, and their measurements as (epoch, signal, metric, value)."""
-    parts, rows = [], []
-    for p, r in (event_epochs(combined, events, cfg), cycle_epochs(combined, events, cfg), named_windows(combined, cfg)):
+def build(combined, events, cfg) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """All epochs of a session as one long table, their measurements as (epoch, signal, metric,
+    value), and for the report: the share of flight in every epoch and the epochs left out."""
+    parts, rows, left_out = [], [], []
+    for p, r in (event_epochs(combined, events, cfg, left_out), cycle_epochs(combined, events, cfg, left_out),
+                 named_windows(combined, cfg)):
         parts += p
         rows += r
     empty = pd.DataFrame(columns=["epoch_id", "kind", "label", "event_id", "t_rel_s", "time_s"])
     epochs = pd.concat(parts, ignore_index=True) if parts else empty
     table = pd.DataFrame(rows, columns=["epoch_id", "kind", "label", "signal", "metric", "value"])
-    return epochs, table
+    flying = {p["epoch_id"].iat[0]: flown(p) for p in parts} if "flying" in combined else {}
+    return epochs, table, {"share_flying": flying, "left_out": left_out}

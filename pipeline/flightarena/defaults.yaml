@@ -12,7 +12,7 @@ channels:               # names of the DAQ channels, as listed in params.data_ro
   wbf: WBF
   wba_left: WBA_left
   wba_right: WBA_right
-  hutchen: hutchen_right
+  hutchen: [hutchen_left, hutchen_right]   # raw wing signals, one per wing; used together
   arena_x: arena_x
   arena_y: arena_y
   basler_trigger: basler_trigger
@@ -38,6 +38,18 @@ phantom:
                         # (else estimated from the Recording gate); or a number
   phase_check: true     # wingbeat phase of every frame, when the clock runs once per wingbeat
 
+wingbeats:              # counted from the raw Hutchen signals (step 1)
+  range_hz: [30, 420]   # wingbeat frequencies that can be followed
+  frequency_beats: 5    # wingbeat frequency = this many beats / the time they took (1 = every beat)
+
+flying:                 # a counted beat is flight when it is regular and swings far enough
+  max_period_change: 0.2    # its period differs from the beat before by at most this share
+  min_amplitude: 0.15       # its swing reaches this share of the session's flight amplitude
+  min_amplitude_v: 0.5      # and this many volts (keeps out mains hum while the fly is still)
+  wings: either             # the swing must be large enough on either wing | on both
+  min_flight_s: 0.1         # a shorter stretch of such beats is not flight
+  min_stop_s: 0.05          # a shorter interruption is not a stop
+
 spiracle:               # ImageJ table: one row per Phantom frame
   suffix: _PhantomCamera.xlsx
   first_row: 2          # first data row; row 1 is the header
@@ -57,8 +69,10 @@ wings:                  # Benifly table: one row per top-camera frame
   frame_base: auto      # number the table gives to the first video frame: auto | 0 | 1
 
 signals:
-  wbf_hz_per_volt: 100  # wingbeat frequency = volts x this
+  wbf_source: hutchen   # wingbeat frequency from: hutchen (counted wingbeats) | analyzer
+  wbf_hz_per_volt: 100  # analyzer: wingbeat frequency = volts x this
   smooth_ms: 5          # moving average on the analyzer channels
+  blank_not_flying: false   # empty the amplitude and power columns while the fly is not flying
   grid_hz: 1000         # rate of <base>_combined.csv; null = the acquisition rate
   max_gap_s: 0.5        # camera signals are not interpolated across a hole longer than this
   power: {c_pro: 1.44e-7, c_ind: 10.5, scale: 3.3333333333333335}
@@ -77,6 +91,7 @@ epochs:
   cycles: auto          # auto = stimulus periods covered by the spiracle recording (all periods
                         # when there is none); or [t0, t1] in seconds
   windows: {}           # named absolute windows in seconds, e.g. {flight: [10, 70]}
+  min_flying: 0         # leave out an epoch when the fly flew for less than this share of it (0 to 1)
 
 metrics:
   min_finite: 0.9             # a cycle is usable when this share of its samples is finite

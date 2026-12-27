@@ -67,7 +67,7 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
                  fs=10000, trial_length=60.0, blocks=1, windows=((25.0, 35.0),), randomized=(), visual="closed_X",
                  phantom="wingbeat", phantom_window=(15.0, 45.0), phantom_fps=500.0, phantom_blocks=(1,), basler=True,
                  tables=True, co2="OFF", cues=(), seed=0, gain=1.0, delays=(2.0, 1.0, 0.5), occluded_share=0.01,
-                 tail_frames=40) -> dict:
+                 tail_frames=40, stops=(), analyzer_gain=1.0, analyzer_lag_s=0.0) -> dict:
     """Write one synthetic session (<base>.mat) and, with `tables`, its ImageJ-style xlsx and
     Benifly-style csv. Returns what a correct analysis must recover.
 
@@ -75,7 +75,10 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
              'fixed_fps' (internal clock) or None; recorded over `phantom_window` of each of `phantom_blocks`.
     windows: opto windows per block [(on, off), ...]; randomized: durations in ms, evenly spaced, 0 = sham.
     visual:  'closed_X' or 'closed_X_open_Y' (20 s sine on the Y axis; responses lag it by `delays`
-             seconds for aperture, wing amplitude and wingbeat frequency)."""
+             seconds for aperture, wing amplitude and wingbeat frequency).
+    stops:   [(start, stop), ...] in session time: the fly stops flying, the Hutchen signals fall to
+             hum and noise, and a wingbeat-driven frame clock falls silent.
+    analyzer_gain, analyzer_lag_s: how the analyzer's frequency output misreads the true frequency."""
     rng = np.random.default_rng(seed)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -101,15 +104,26 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
     aperture = 0.65 + drift * 0.05 * np.sin(2 * np.pi * t / 47 + seed) - gain * 0.6 * drive + 0.25 * lag(delays[0])
     amplitude = 4.6 + drift * 0.05 * np.sin(2 * np.pi * t / 13) - gain * 0.8 * drive + 0.4 * lag(delays[1])
     frequency = 225 + drift * 2 * np.sin(2 * np.pi * t / 17) - gain * 20 * drive + 8 * lag(delays[2])
-    theta = 2 * np.pi * np.cumsum(frequency) / fs
+    beating = np.ones(n)
+    for start, stop in stops:
+        beating[int(round(start * fs)):int(round(stop * fs))] = 0.0
+    theta = 2 * np.pi * np.cumsum(frequency * beating) / fs         # the wings stand still during a stop
+    width = int(0.02 * fs)
+    fade = np.clip(np.convolve(beating, np.ones(width) / width, mode="same"), 0, 1) if len(stops) else beating
 
     data = {name: np.zeros(n) for name in ROWS}
     data["time_s"] = t_block
     data["LED_driver"] = 5.0 * light
-    data["WBF"] = frequency / 100
+    heard = frequency * beating                                     # what the analyzer makes of it: gain error, sluggish
+    if analyzer_lag_s:
+        a = np.exp(-1 / (analyzer_lag_s * fs))
+        heard = lfilter([1 - a], [1, -a], heard - heard[0]) + heard[0]
+    data["WBF"] = analyzer_gain * heard / 100
     data["WBA_left"] = 8 + 4 * (amplitude - 4.6) + 0.2 * np.sin(2 * np.pi * t / 5)       # steering: left and right
     data["WBA_right"] = 8 + 4 * (amplitude - 4.6) - 0.2 * np.sin(2 * np.pi * t / 5)      # differ, their mean does not
-    data["hutchen_left"], data["hutchen_right"] = 3 * np.sin(theta), 3 * np.sin(theta + 0.2)
+    swing = lambda th: np.sin(th) + 0.5 * np.sin(2 * th + 0.6)    # once per wingbeat, with the strong second harmonic of real signals
+    hum = 0.03 * np.sin(2 * np.pi * 60 * t) + 0.02 * np.sin(2 * np.pi * 180 * t)
+    data["hutchen_left"], data["hutchen_right"] = 3 * fade * swing(theta) + hum, 3 * fade * swing(theta + 0.05) + hum
     data["arena_x"] = 5 + 3 * np.sin(2 * np.pi * t / 7)
     data["arena_y"] = np.full(n, 10.0)
     if oscillating:                                                 # staircase of the wrapping Y frame
@@ -117,8 +131,9 @@ def make_session(folder, *, experiment="demo_ChR", genotype="DEMO_ChR", fly=1, t
         data["arena_y"] = 10 * (np.floor(position) % 8) / 8
     data["EMG"] = 0.002 * rng.standard_normal(n)
 
-    truth = {"aperture": aperture, "amplitude": amplitude, "frequency": frequency, "time": t, "delays": delays,
-             "zero_s": zero, "period_s": period}
+    truth = {"aperture": aperture, "amplitude": amplitude, "frequency": np.where(beating > 0, frequency, np.nan), "time": t,
+             "delays": delays, "zero_s": zero, "period_s": period, "flying": beating > 0,
+             "beat_times": np.interp(2 * np.pi * np.arange(1, int((theta[-1] + 0.025) / (2 * np.pi)) + 1) - 0.025, theta, t)}
     phantom_struct, tables_written = {"enable": False, "attempted": np.zeros(blocks, dtype=bool)}, {}
 
     # ---- Basler cameras: 100 Hz trigger from 0.05 s of every block; the video also holds tail frames

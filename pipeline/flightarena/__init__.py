@@ -6,7 +6,7 @@
 from .config import load_config
 from .session import Session
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["Session", "load_config", "run"]
 
 

@@ -450,3 +450,23 @@ Answered in the second round:
   check of the analyzer's frequency reading against the frame rate was added.
 - **Multi-block Basler frames** remain approximate after block 1, as section 4 describes;
   the suggested change to `run_session_unified.m` (section 9) still stands.
+
+## 13. Added after the first build (version 0.2): wingbeats from the raw Hutchen signals
+
+Checking the two real sessions showed that the analyzer's frequency output reads 1.3 % above
+the true wingbeat frequency and follows it about 0.13 s late, while wingbeats counted from the
+raw Hutchen signals match the wingbeat-driven frame clock beat for beat. Decided in review:
+
+- **Wingbeat frequency** is counted from the Hutchen signals by default (5 beats over the time
+  they took); the analyzer reading stays selectable (`signals.wbf_source`) and both are written.
+  Step 1 lists every wingbeat in `<base>_wingbeats.csv`.
+- **Flying flag** from the same beats: regular beats with enough swing on either wing. No lower
+  frequency limit at 100 Hz; a smaller swing alone is not a stop; both wings are used. The flag
+  only marks, with two optional settings to blank signals or leave out epochs.
+- A wing-tracking verdict will be combined with it (flying only if both agree) once it is
+  known how the Benifly output marks such frames.
+- Sessions with several blocks are, in practice, not recorded; the approximate placing of
+  Basler frames after block 1 (section 4) therefore has no practical weight.
+
+What is still needed from the rig is listed in `pipeline/README.md` ("Still needed to finish
+checking").
