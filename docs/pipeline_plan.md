@@ -1,0 +1,343 @@
+# Flight-arena analysis pipeline: plan for review
+
+Status: proposal, 2026-12-27. Nothing below is implemented yet.
+
+## 1. Goal
+
+One pipeline for sessions recorded with `run_session_unified.m`
+([flight_arena_matlab](https://github.com/camellyc/flight_arena_matlab)): wingbeat-analyzer
+signals always, plus Phantom spiracle imaging and Basler wing tracking when they exist.
+It replaces the Step 1-3 notebooks of
+[Spiracle_Imaging](https://github.com/camellyc/Spiracle_Imaging) and the wingbeat-only
+notebooks of this repository. The EMG notebooks stay exactly as they are; EMG gets a
+reserved place (section 8) and no code for now.
+
+Design rules:
+
+- A small importable package, one module per job. Steps are thin functions that call it.
+- Every step reads only the files of the step before it (plus the raw `.mat` in steps 0-2)
+  and writes plain CSV, a QC figure and a JSON report, so each stage can be checked by eye
+  and rerun on its own.
+- Nothing is taken from file names or hard-coded: sample rate, channel rows, stimulus
+  times and camera settings come from the `.mat`. Analysis choices live in one YAML config
+  per dataset.
+- A modality that is absent is skipped and reported, never an error.
+
+## 2. What the new acquisition file changes
+
+| Old analysis assumed | `run_session_unified` writes | Consequence |
+|---|---|---|
+| MAT v5/v7, read with `scipy.io.loadmat` | MAT v7.3 (HDF5) | reader built on `h5py` |
+| 9 rows in a fixed order, 20 kHz, double | 14 rows named in `params.data_rows`, rate in `params.acq.SampleRate` (10 kHz now), single | rows resolved by name; every window given in ms |
+| row 1 = absolute time | row 1 = time within the block, restarting each block | global time rebuilt from `params.blockStartIdx` |
+| stimulus found by detecting LED pulse trains, or from `allRandomizedStimOrders` | `stimTable`: block, onset, offset, duration, amplitude, randomized or window, shams included | events are read; the LED monitor channel becomes a check |
+| Phantom TTL on a patchable channel | `phantom_fsync` (frame clock) and `phantom_recording` (gate) channels; `phantom` struct with mode, window, trigger sample, gate on/off, files, file count | frame times computed per mode (step 1) |
+| Basler trigger in row 9 | `basler_trigger`, `basler_shutter`; `baslerInfo` with frames written, dropped, expected | frame counts reconciled before any frame gets a time |
+| visual stimulus assumed (`sin(2*pi*0.05*t)`) | `arena_x`, `arena_y` recorded; `params.visual` | stimulus measured |
+| metadata in the file name | `params.meta`: experiment, genotype, fly, trial, regime, positions, visual type, CO2, notes | manifest built from metadata |
+
+## 3. The pipeline at a glance
+
+```
+<base>.mat ──► 0 index ───► 0_manifest.csv              one row per session; you edit `include`
+           ──► 1 sync ────► 1_sync/<base>_events.csv
+                            1_sync/<base>_frames_phantom.csv     if the Phantom recorded
+                            1_sync/<base>_frames_basler.csv      if the Basler cameras ran
+<base>_PhantomCamera.xlsx ┐
+<base>_TopCamera.csv ─────┴► 2 signals ► 2_signals/<base>_spiracle_frames.csv
+                                         2_signals/<base>_wing_frames.csv
+                                         2_signals/<base>_combined.csv    all signals, one grid
+                             3 epochs ─► 3_epochs/<base>_epochs.csv
+                                         3_epochs/<base>_epoch_metrics.csv
+                             4 summary ► 4_summary/<analysis>/<group>/*.csv, *.svg, *.png
+```
+
+Each step also writes `<base>_<step>.json` (counts, warnings, parameters used, code
+version) and one PNG for a quick visual check. A step is skipped when its outputs are
+newer than its inputs; `--force` reruns it.
+
+How each situation is handled:
+
+| Situation | What happens |
+|---|---|
+| No Phantom, or the recording failed | all steps run on the analyzer signals; spiracle columns absent |
+| Phantom in `framesync`, regular external clock | frame time = its F-Sync edge |
+| Phantom in `framesync`, device-triggered (irregular) clock | same rule; gaps longer than `max_gap_s` are left empty, not interpolated |
+| Phantom in `fixed_fps` (internal clock) | frame time from trigger time, fps and post-trigger frames |
+| No wing-tracking file | camera amplitude and flight power absent; analyzer WBA still gives % change |
+| Immobilised fly (`visual.mode = none`) | flight signals ignored, spiracle only |
+| Opto randomized, windows, both, shams | every `stimTable` row is an event; the config selects and groups them |
+| Oscillating visual stimulus | cycles taken from the measured arena Y signal |
+| Several blocks | one global time axis; events and frames carry `block` |
+| Phantom recorded in several blocks | one frame table per recorded block |
+
+## 4. The steps
+
+### Step 0: index
+
+In: the folder of `<base>.mat` files. Out: `0_manifest.csv`.
+
+One row per session with the metadata (`params.meta`), a `fly_id` (date + genotype + fly
+number), what was acquired (rate, blocks, opto mode and durations, visual mode, Phantom
+mode and window, Basler frames written vs expected), which companion files were found, and
+the acquisition problems that can be derived from the file (too few camera frames, a
+Phantom recording that is missing or empty). Two columns are yours: `include` and
+`exclude_reason`. They replace deleting bout files and renaming folders with `_Y`.
+Per-trial parameter overrides (for example the occlusion threshold) are extra columns here.
+Re-running the step adds new sessions and keeps your edits.
+
+### Step 1: sync (when did everything happen)
+
+In: `.mat` only. Out: `1_sync/`.
+
+**Events** (`_events.csv`: `event_id, kind, block, source, onset_s, offset_s, duration_ms,
+amplitude_V, sham, led_onset_s, led_offset_s`). Opto events come from `stimTable`,
+converted to global time. Each is checked against the LED monitor channel; a disagreement
+is reported, not silently fixed. For oscillating visual sessions the arena Y voltage is
+decoded (unwrap the stepped position, slope = velocity, as `session_overview.m` does), a
+sinusoid is fitted, and each stimulus period becomes a `visual_cycle` event.
+
+**Phantom frame clock** (`_frames_phantom.csv`: `frame, time_s, block, clock, ifi_ms`),
+chosen from `phantom.mode`, overridable in the config:
+
+- `fsync` (framesync, regular or device-triggered): rising edges of `phantom_fsync`
+  (threshold 1.5 V; debounce 2 ms, capped at half the median edge interval so fast clocks
+  are not thinned). Edges up to `rec_off` are candidates and the saved frames are the
+  **last M** of them: the end-anchored rule of the old Step 1. M is the row count of the
+  measurement file when it exists, else `phantom.file_count`. The report gives edges
+  inside the Recording gate vs M, first frame vs `rec_on`, the inter-frame-interval
+  distribution and any suspiciously short interval. More frames than edges means pulses
+  are being missed (too narrow for the sample rate) and stops the session with that message.
+- `fixed_fps` (internal clock): no per-frame edge is recorded, so
+  `t_i = t_trigger + (i - i_trigger) / fps`, with `i_trigger = M - post_trigger_frames`
+  for a trigger at the end (the old immobilised-fly rule) or 0 for a trigger at the start,
+  and `t_trigger` from `phantom.trigger_sample_idx`. The one-frame uncertainty is stated
+  in the report and `rec_off` is used as a cross-check.
+
+**Basler frame clock** (`_frames_basler.csv`: `frame, time_s, block`): frame k is the k-th
+rising edge of `basler_trigger` over the whole recording (old rule). The edge count is
+compared with `baslerInfo.<cam>.frames` and with the tracking file. Equal: one to one.
+Not equal: the `basler_shutter` edges (exposures actually taken) are used when their count
+matches, which covers the half-rate sessions of 2026-10-01 to 10-13 noted in the
+acquisition code. Anything else is flagged in the report and manifest rather than guessed.
+
+### Step 2: signals (one table per session)
+
+In: step-1 files, the `.mat`, and the measurement files that exist. Out: `2_signals/`.
+
+- `_spiracle_frames.csv` (`frame, time_s, raw_roi, raw_ref, normalized_intensity,
+  occluded, rescaled_intensity`): the per-frame measurements joined to their frame times,
+  occlusion filter, rescaling (definitions in section 5).
+- `_wing_frames.csv` (`frame, time_s, left, right, wingbeat_amplitude`).
+- `_combined.csv`: every signal on one uniform grid (`grid_hz`, default 1 kHz) covering the
+  whole session. It keeps the old column names so old notebooks can still read it:
+  `time_s, rescaled_intensity, wingbeat_amplitude, wingbeat_frequency,
+  inferred_flight_power, stimulus_sine`, and adds `block, wba_left_v, wba_right_v, wba_v,
+  opto_on, stimulus_velocity, arena_x`. Camera-derived columns are empty outside their
+  coverage and missing altogether when the modality is absent.
+
+### Step 3: epochs (cut and measure, still per session)
+
+In: `_combined.csv` and `_events.csv`. Out: `3_epochs/`.
+
+`_epochs.csv` is a long table (`epoch_id, kind, t_rel_s`, signals). Three kinds:
+
+- `opto`: for every selected event, onset - `pre_s` to offset + `post_s` (5 s and 5 s),
+  time relative to onset, plus the baseline-normalised wingbeat columns.
+- `cycle`: every complete stimulus period inside the analysis window, time within cycle.
+- `window`: named absolute windows from the config (for example 10 to 70 s, or first and
+  last cycle), used for means, correlations and peak/trough.
+
+`_epoch_metrics.csv` holds every number that depends on one session only: per opto event
+the baseline, stimulus and post means of each signal; per cycle and signal the lock-in
+amplitude, phase, delay, variance explained, cross-correlation delay and harmonic ratio;
+per window the means, Pearson r values and top/bottom-10 % statistics; per trial the
+circular-mean phase, coherence gate and rise/fall times.
+
+### Step 4: summaries (across trials and flies)
+
+In: all step-3 files and the manifest (only rows with `include`). Out: `4_summary/`.
+Each analysis is one function registered by name; the config lists which to run.
+
+- **4A opto**: grouped by genotype, duration, amplitude, source and any manifest column
+  you name. Mean ± SEM traces on a 100 Hz grid over the range common to all traces,
+  fraction of traces with the stimulus on, n. Figures: the stacked peristimulus figure
+  (stimulus strip + one panel per available signal) and the dual-axis wingbeat figure
+  (WBF with WBA change in %), individual traces drawn faintly behind the mean.
+- **4B oscillation**: window summary, cycle-folded summary, correlation table and paired
+  window comparison, peak/trough comparison, lock-in tables (`per_cycle`, `per_trial`,
+  `summary_by_response`), rise/fall statistics, phase-averaged figure and the three
+  raincloud figures.
+- **4C comparison**: two conditions defined by any manifest column (30 vs 60 min, CO2 on
+  vs off, sp1 vs sp2), paired by fly: window means, paired tests, spiracle-flight
+  correlations, trace overlays.
+
+## 5. Analyses carried over, with their definitions
+
+| # | Analysis (old location) | Definition kept | New home |
+|---|---|---|---|
+| 1 | TTL edges (Step 1, blocks 2 and 5) | rising edge of `V >= 1.5`, 2 ms debounce | step 1 |
+| 2 | Phantom frame times (block 2) | last M edges at or before `rec_off` (+1 sample) | step 1 |
+| 3 | Wingbeat frequency | 100 × volts = Hz | step 2 |
+| 4 | Occlusion filter (block 2.5) | centred rolling median over 51 frames (`min_periods = 1`); frame flagged when `abs(raw - median) / median > 0.075` on the ROI or the reference trace; medians below 50 skipped; flagged frames set to NaN | step 2, threshold overridable per trial |
+| 5 | Aperture rescaling (block 3) | `(x - p1) / (p99 - p1)` over the valid frames of the session, no clipping | step 2 |
+| 6 | Camera wingbeat amplitude (block 5) | `LeftWing + RightWing + 3.1416` rad | step 2 |
+| 7 | Grid merge (block 6) | linear interpolation, empty outside coverage | step 2 |
+| 8 | Inferred flight power (block 6) | `(C_pro (Φ/2)^3 n^3 + C_ind (Φ/2)^-0.5) × 10/3`, `C_pro = 1.44e-7`, `C_ind = 10.5`, empty where Φ or n is missing or ≤ 0 | step 2 |
+| 9 | Peristimulus window (Step 2A) | onset - 5 s to offset + 5 s, time relative to onset, `opto_on` | step 3 |
+| 10 | Wingbeat baseline normalisation (wingbeat-only notebooks) | baseline -2 to 0 s; ΔWBF = WBF - baseline mean; WBA % = WBA / baseline mean × 100, plotted as change from 100 | step 3 |
+| 11 | Peristimulus summary (Step 3A) | 100 Hz grid over the intersection of ranges; mean ± SEM; shading to the median offset | 4A |
+| 12 | Oscillation summary (Step 2B, block 8) | window mean ± SEM, 100 Hz grid | 4B |
+| 13 | Cycle folding (2B, block 9) | each period folded onto 0 to period | 4B |
+| 14 | Pearson r (2B, block 10) | spiracle vs amplitude, frequency, power; stimulus vs each of the four signals; per window; needs ≥ 3 finite pairs | step 3 → 4B |
+| 15 | Paired window comparison (2B, block 10b) | paired t, Wilcoxon (exact for n ≤ 25), mean difference, SEM, 95 % CI, Cohen's dz | 4B |
+| 16 | Peak, trough, swing (2B, block 11) | mean of the top 10 % and of the bottom 10 % of samples, and their difference | step 3 → 4B |
+| 17 | Lock-in (Step 3B, block 4) | `a = 2 mean(y cos ωt)`, `b = 2 mean(y sin ωt)`, `R = hypot(a, b)`, `φ = atan2(a, b)`, delay `= -φ/ω`, variance explained `= R^2 / (2 var y)`; cycle usable when ≥ 90 % finite; circular cross-correlation delay; `P(2f)/P(f)`; optional phase-shuffle p | step 3 |
+| 18 | Trial aggregation and gate (3B, block 6) | circular mean of cycle phases; trial counts as tracking when mean variance explained ≥ 0.05; rise (10→90 %) and fall (90→10 %) times on the cycle-averaged trace, levels from its own min and max | step 3 |
+| 19 | Phase-averaged figure, rainclouds, tests (3B, blocks 8-11) | z-score within trial; delay raincloud on all trials; rise/fall on gated trials, frequency excluded; paired t, Wilcoxon (n ≥ 6), Shapiro on the differences | 4B |
+| 20 | Condition comparison (Step 2C) | per-trial mean in a window (10 to 70 s), paired by fly, Wilcoxon and paired t (n ≥ 5), spiracle-flight r (≥ 10 samples), overlays | 4C, any two conditions |
+| 21 | Immobilised-fly peristimulus | -2 to +5 s around each onset, epochs averaged per fly, grand mean ± SEM; rescaling without the occlusion filter | 4A with `fixed_fps` timing and `occlusion: off` |
+| 22 | Internally-triggered video cleaner | occlusion filter (threshold 0.05) and rescaling, time = frame / fps | the same spiracle functions, callable on a recording that has no `.mat` |
+| 23 | Plot style | Arial, editable SVG text, 300 dpi; stimulus colour by effector | `plots.py` |
+
+Not carried over unless you ask: the 10-30 s vs 50-70 s correlation/AUC table of the
+legacy notebook, and the MATLAB `summarize_*` "approximate power" `(WBA × WBF)^3`.
+
+## 6. Deliberate changes from the old behaviour (please confirm each)
+
+1. **Stimulus timing** comes from `stimTable`, verified against the LED monitor. All events
+   are analysed: window stimuli (which the MATLAB `summarize_*` scripts excluded and which
+   are now the standard opto stimulus), randomized stimuli and shams. Old Step 2A kept only
+   the longest pulse train of a trial.
+2. **Wingbeat frequency** is the full-rate analyzer channel with a 5 ms moving average
+   (the rule of the wingbeat-only notebooks), available for the whole trial. Old Step 1
+   sampled it at the Phantom frames and interpolated.
+3. **Grid rate** 1 kHz by default instead of 20 kHz. The signals are slow and the files
+   become small enough to open. I expect the numbers that follow (lock-in, r, percentiles)
+   to be unchanged within rounding; milestone 2 measures that instead of assuming it.
+   `grid_hz: null` keeps the acquisition rate.
+4. **Whole-trial coverage**: analyzer and camera amplitude signals are kept for the whole
+   recording, not only inside the Phantom window.
+5. **N is flies.** Events are averaged within a trial, trials within a fly, flies within a
+   group; SEM uses the sample SD (ddof = 1). Old Step 3A used N = trials; the wingbeat-only
+   notebooks used ddof = 0 and treated every `.mat` as a separate fly. The fly identity now
+   comes from the metadata. `unit: trial` restores the old count.
+6. **Oscillation reference** is the measured arena Y velocity, and cycles are whichever
+   complete periods lie inside the analysis window. The old code assumed a sine with zeros
+   at 20, 40, 60, 80 s and fixed windows 20-40 and 60-80 s; the current standard trial
+   (62 s, Phantom 20-60 s) holds two cycles, so "first vs last cycle" replaces those windows.
+   The modelled sine stays available as a fallback and its offset from the measured one is
+   reported.
+7. **Lock-in** is computed as a least-squares fit of `[1, cos, sin]`. For a complete cycle
+   it equals the old projection; for a cycle with occluded gaps it removes the leakage of
+   the mean into the estimate.
+8. **Gaps**: interpolation across missing frames is limited to `max_gap_s` (default 0.5 s).
+   Regular-clock recordings are unaffected; device-triggered recordings no longer get a
+   straight line drawn across a stretch with no frames.
+9. **Trial exclusion** through the manifest `include` column instead of deleting files or
+   renaming folders.
+
+New, optional, off unless useful to you: a `flying` flag from the analyzer frequency to
+mark flight stops; a per-fly scalar table for opto (baseline, stimulus, post means) to
+support statistics; for device-triggered sessions, the wingbeat phase of every Phantom
+frame from the Hutchen channel, as a check that frames stayed phase-locked.
+
+## 7. Where the code lives
+
+Proposed: this repository, new folder `pipeline/`, developed on branch
+`claude/wizardly-cerf-mjqbp3` until you have reviewed it. The existing EMG notebooks stay
+at the repository root, untouched. (Note that `.gitignore` here ignores any folder named
+`legacy/`, so nothing kept in the repository may be given that name.)
+
+```
+pipeline/
+  README.md          install, run, file formats
+  pyproject.toml     `pip install -e pipeline`, so notebooks import it from anywhere
+  flightarena/
+    config.py        defaults, YAML loading, per-trial overrides; unknown keys are errors
+    session.py       read <base>.mat: data by channel name, rate, blocks, stimTable, phantom, baslerInfo, meta
+    ttl.py           edges, debounce, gates, pulse trains
+    sync.py          events, Phantom and Basler frame clocks, visual-stimulus decoding
+    streams.py       per-frame tables (spiracle xlsx, wing csv): read, clean, attach to a clock
+    signals.py       analyzer signals, power model, uniform-grid merge
+    epochs.py        opto / cycle / window epochs, baseline normalisation
+    metrics.py       lock-in, correlations, peak/trough, rise/fall
+    stats.py         mean ± SEM, hierarchical averaging, paired tests, circular statistics
+    plots.py         plot style and the standard figures
+    steps.py         step0_index ... step4_summary, and run(config, steps)
+  configs/           example_opto.yaml, example_oscillation.yaml, example_wingbeat_only.yaml
+  notebooks/         run_pipeline.ipynb (one cell per step), inspect_session.ipynb (interactive zoom)
+  tests/             unit tests, old-vs-new parity tests, synthetic session generator
+```
+
+Run from a terminal (`python -m flightarena run config.yaml --steps 0-4`) or from
+`run_pipeline.ipynb`. Dependencies: numpy, scipy, pandas, matplotlib, h5py, pyyaml,
+openpyxl.
+
+On your computers: clone the repository to a local disk and update it with `git pull`.
+Keeping the working copy inside Google Drive and copying it into git (the current
+`sync_from_drive.ps1` route) is slow and can overwrite newer work. Raw data stays where it
+is; pipeline output goes to a separate `out_dir` so the raw folders remain read-only.
+
+GitHub pages to update once the pipeline is merged:
+
+1. `README.md` of this repository (its front page): add the unified pipeline at the top
+   with a link to `pipeline/README.md`, and keep the EMG instructions below as the
+   published version. Its "Repository contents" table is out of step with the repository
+   and should be corrected at the same time: it names six files that are not there
+   (`Step4_averaging_and_plot.ipynb`, `Step4_no_EMG_plotting.ipynb`,
+   `step_mat_to_summary_no_EMG.ipynb`, `analyze_paired_6col.ipynb`,
+   `append_stimulus_sine.ipynb`, `tiff_trace_overlay.ipynb`) and omits seven that are
+   (`Step4A_`, `Step4B_`, `Step5_`, `Step6_` notebooks, `convert_binary_to_mat.ipynb`,
+   `mat_to_summary_noEMG_step1.ipynb`, `spiracle_helper_functions_legacyEMG.py`).
+2. `README.md` of Spiracle_Imaging, section "Related repository": say that sessions from
+   `run_session_unified` are analysed with the new pipeline and that its notebooks remain
+   the published version for the 9-channel, 20 kHz data.
+3. flight_arena_matlab has no README: add a short one naming the output files and linking
+   here, and update the header comment of `run_session_unified.m` that says window stimuli
+   are excluded from analysis.
+4. The "About" line of this repository on GitHub.
+
+## 8. Room for later
+
+- **EMG**: the reader already exposes the `EMG` channel. Spike detection would be one new
+  module producing spike times as an event stream in step 2 and a rate column in
+  `_combined.csv`; steps 3 and 4 then work on it unchanged.
+- **Other per-frame measurements** (side camera, a second ROI): one entry in the config
+  naming the file suffix, the clock it belongs to and its columns.
+- **ROI intensity straight from the TIFF folder** instead of the manual measure-and-export
+  step.
+- **Old 9-channel files**: one adapter function in `session.py`.
+
+## 9. Verification and order of work
+
+- Unit tests on synthetic signals for every module.
+- Parity tests: the old functions (occlusion filter, rescaling, power, lock-in, rise/fall,
+  mean ± SEM, paired statistics) are copied verbatim into the tests and the new code must
+  reproduce them on the same input wherever section 6 does not announce a change.
+- End-to-end test on real example sessions (section 10).
+
+Milestones, each pushed to the branch for you to look at:
+
+1. Reader, step 0 and step 1, with the sync QC figure.
+2. Step 2 and the parity tests.
+3. Step 3 and 4A (opto).
+4. 4B (oscillation) and 4C (comparison).
+5. README, example configs, notebooks.
+
+## 10. What I need from you
+
+1. Home of the code: this repository under `pipeline/`, or a new repository?
+2. Confirm or change the nine points of section 6, in particular N = flies (5).
+3. Spiracle measurements: still `<base>_PhantomCamera.xlsx` with ROI in column B, reference
+   in D, ratio in E, data from row 2?
+4. Wing tracking: still `<base>_TopCamera.csv` with `Frame`, `LeftWing`, `RightWing`, frame
+   numbers starting at 1? Is the side camera analysed at all?
+5. Device-triggered clock: when the device double-triggers, does the Phantom save an extra
+   frame? Is the trigger pulse wider than about 0.2 ms, so that 10 kHz sampling cannot miss it?
+6. Do sessions recorded before September 2026 (9 channels, 20 kHz) need to run through the
+   new pipeline?
+7. Anything in section 5 to drop, or anything missing from it?
+8. Example data to validate against, small is fine: one `hw.simulate` session, and one real
+   session per type you care about (opto with Phantom, oscillation, device-triggered,
+   fixed fps) with its `.xlsx` and `.csv` companions.
