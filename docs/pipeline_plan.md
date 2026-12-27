@@ -1,16 +1,20 @@
 # Flight-arena analysis pipeline: plan for review
 
-Status: proposal, 2026-12-27. Nothing below is implemented yet.
+Status: proposal, 2026-12-27, revised after the first review round and a check against
+two real sessions (section 9). Nothing below is implemented yet.
 
 ## 1. Goal
 
 One pipeline for sessions recorded with `run_session_unified.m`
 ([flight_arena_matlab](https://github.com/camellyc/flight_arena_matlab)): wingbeat-analyzer
-signals always, plus Phantom spiracle imaging and Basler wing tracking when they exist.
+signals always, plus spiracle measurements (ImageJ, from the Phantom frames) and wing
+tracking (Benifly, from the top-camera video) when they exist. Both arrive as a table
+with one row per frame; the pipeline never opens a video or an image.
 It replaces the Step 1-3 notebooks of
 [Spiracle_Imaging](https://github.com/camellyc/Spiracle_Imaging) and the wingbeat-only
 notebooks of this repository. The EMG notebooks stay exactly as they are; EMG gets a
-reserved place (section 8) and no code for now.
+reserved place (section 8) and no code for now. Sessions recorded in September 2026 or
+earlier are out of scope and stay with the old notebooks.
 
 Design rules:
 
@@ -77,8 +81,9 @@ How each situation is handled:
 
 In: the folder of `<base>.mat` files. Out: `0_manifest.csv`.
 
-One row per session with the metadata (`params.meta`), a `fly_id` (date + genotype + fly
-number), what was acquired (rate, blocks, opto mode and durations, visual mode, Phantom
+One row per session with the metadata (`params.meta`), a `fly_id` (date + experiment +
+genotype + fly number, all from the metadata: the genotype is no longer in the file
+name), what was acquired (rate, blocks, opto mode and durations, visual mode, Phantom
 mode and window, Basler frames written vs expected), which companion files were found, and
 the acquisition problems that can be derived from the file (too few camera frames, a
 Phantom recording that is missing or empty). Two columns are yours: `include` and
@@ -95,7 +100,10 @@ amplitude_V, sham, led_onset_s, led_offset_s`). Opto events come from `stimTable
 converted to global time. Each is checked against the LED monitor channel; a disagreement
 is reported, not silently fixed. For oscillating visual sessions the arena Y voltage is
 decoded (unwrap the stepped position, slope = velocity, as `session_overview.m` does), a
-sinusoid is fitted, and each stimulus period becomes a `visual_cycle` event.
+sinusoid is fitted, and each stimulus period becomes a `visual_cycle` event. Cue beeps
+(`params.cue_beep_played_s`, the prompts for switching CO2 by hand) become `cue` events,
+so windows can be cut around them like around any other event; their time is when the
+beep started, not when the hand acted.
 
 **Phantom frame clock** (`_frames_phantom.csv`: `frame, time_s, block, clock, ifi_ms`),
 chosen from `phantom.mode`, overridable in the config:
@@ -104,10 +112,12 @@ chosen from `phantom.mode`, overridable in the config:
   (threshold 1.5 V; debounce 2 ms, capped at half the median edge interval so fast clocks
   are not thinned). Edges up to `rec_off` are candidates and the saved frames are the
   **last M** of them: the end-anchored rule of the old Step 1. M is the row count of the
-  measurement file when it exists, else `phantom.file_count`. The report gives edges
-  inside the Recording gate vs M, first frame vs `rec_on`, the inter-frame-interval
-  distribution and any suspiciously short interval. More frames than edges means pulses
-  are being missed (too narrow for the sample rate) and stops the session with that message.
+  measurement file when it exists, else `phantom.file_count`. Three checks go into the
+  report: the number of edges between the trigger and `rec_off` must equal the camera's
+  post-trigger frames (`aqParams_readback.PTFrames`); the first kept frame must lie no
+  more than one frame interval before `rec_on`; and the interval distribution is listed
+  with the count of doubled and skipped pulses. More frames than edges stops the session
+  with a message, since no rule can then place the frames.
 - `fixed_fps` (internal clock): no per-frame edge is recorded, so
   `t_i = t_trigger + (i - i_trigger) / fps`, with `i_trigger = M - post_trigger_frames`
   for a trigger at the end (the old immobilised-fly rule) or 0 for a trigger at the start,
@@ -115,20 +125,27 @@ chosen from `phantom.mode`, overridable in the config:
   in the report and `rec_off` is used as a cross-check.
 
 **Basler frame clock** (`_frames_basler.csv`: `frame, time_s, block`): frame k is the k-th
-rising edge of `basler_trigger` over the whole recording (old rule). The edge count is
-compared with `baslerInfo.<cam>.frames` and with the tracking file. Equal: one to one.
-Not equal: the `basler_shutter` edges (exposures actually taken) are used when their count
-matches, which covers the half-rate sessions of 2026-10-01 to 10-13 noted in the
-acquisition code. Anything else is flagged in the report and manifest rather than guessed.
+rising edge of `basler_trigger` (old rule). The video normally holds more frames than
+there are recorded edges, because the trigger counter keeps running for about 0.4 s
+after the analog recording of a block has ended (8,035 frames against 7,995 edges in the
+sessions of section 9). Those tail frames have no recorded time and are dropped. In a
+one-block session this is exact. With several blocks the tail frames sit between blocks
+and their number per block is not recorded, so frames of later blocks could be placed
+only to within a frame or two; such sessions are flagged until the acquisition script
+records the frame count at each block boundary (a small change, see section 9). Fewer
+frames than edges means frames were dropped: the `basler_shutter` pulses (one per
+exposure actually taken) are used when their count matches the video, and anything else
+is flagged rather than guessed.
 
 ### Step 2: signals (one table per session)
 
 In: step-1 files, the `.mat`, and the measurement files that exist. Out: `2_signals/`.
 
 - `_spiracle_frames.csv` (`frame, time_s, raw_roi, raw_ref, normalized_intensity,
-  occluded, rescaled_intensity`): the per-frame measurements joined to their frame times,
-  occlusion filter, rescaling (definitions in section 5).
-- `_wing_frames.csv` (`frame, time_s, left, right, wingbeat_amplitude`).
+  occluded, rescaled_intensity`): the ImageJ measurements (`<base>_PhantomCamera.xlsx`)
+  joined to their frame times, occlusion filter, rescaling (definitions in section 5).
+- `_wing_frames.csv` (`frame, time_s, left, right, wingbeat_amplitude`): the Benifly
+  output (`<base>_TopCamera.csv`) joined to its frame times.
 - `_combined.csv`: every signal on one uniform grid (`grid_hz`, default 1 kHz) covering the
   whole session. It keeps the old column names so old notebooks can still read it:
   `time_s, rescaled_intensity, wingbeat_amplitude, wingbeat_frequency,
@@ -212,10 +229,15 @@ legacy notebook, and the MATLAB `summarize_*` "approximate power" `(WBA × WBF)^
 2. **Wingbeat frequency** is the full-rate analyzer channel with a 5 ms moving average
    (the rule of the wingbeat-only notebooks), available for the whole trial. Old Step 1
    sampled it at the Phantom frames and interpolated.
-3. **Grid rate** 1 kHz by default instead of 20 kHz. The signals are slow and the files
-   become small enough to open. I expect the numbers that follow (lock-in, r, percentiles)
+3. **Grid rate** of `_combined.csv`: 1 kHz by default instead of 20 kHz. This is the rate
+   of the analysis table only, chosen so the files are small and can be opened; the `.mat`
+   keeps the full acquisition rate. Every signal in the table is slow: spiracle frames
+   arrive about 230 times a second, wing frames 100 times, and wingbeat frequency changes
+   over tens of milliseconds. I expect the numbers that follow (lock-in, r, percentiles)
    to be unchanged within rounding; milestone 2 measures that instead of assuming it.
-   `grid_hz: null` keeps the acquisition rate.
+   `grid_hz: null` keeps the acquisition rate. EMG never passes through this table as a
+   waveform: spikes are to be detected on the raw trace at the acquisition rate
+   (section 8).
 4. **Whole-trial coverage**: analyzer and camera amplitude signals are kept for the whole
    recording, not only inside the Phantom window.
 5. **N is flies.** Events are averaged within a trial, trials within a fly, flies within a
@@ -231,9 +253,13 @@ legacy notebook, and the MATLAB `summarize_*` "approximate power" `(WBA × WBF)^
 7. **Lock-in** is computed as a least-squares fit of `[1, cos, sin]`. For a complete cycle
    it equals the old projection; for a cycle with occluded gaps it removes the leakage of
    the mean into the estimate.
-8. **Gaps**: interpolation across missing frames is limited to `max_gap_s` (default 0.5 s).
-   Regular-clock recordings are unaffected; device-triggered recordings no longer get a
-   straight line drawn across a stretch with no frames.
+8. **Gaps**: camera signals exist only at frame times, so to sit in one table with the
+   DAQ signals the values between frames are filled in with straight lines between
+   neighbouring frames (the old Step 1 did the same). Frames removed as occluded are
+   bridged the same way. New: a hole longer than `max_gap_s` (default 0.5 s) is left empty
+   instead of bridged, so a long run of occluded frames, or a stretch in which the
+   wingbeat-driven frame clock stopped, cannot appear as a straight line that looks like
+   data.
 9. **Trial exclusion** through the manifest `include` column instead of deleting files or
    renaming folders.
 
@@ -300,22 +326,62 @@ GitHub pages to update once the pipeline is merged:
 
 ## 8. Room for later
 
-- **EMG**: the reader already exposes the `EMG` channel. Spike detection would be one new
-  module producing spike times as an event stream in step 2 and a rate column in
-  `_combined.csv`; steps 3 and 4 then work on it unchanged.
+- **EMG**: the reader already exposes the `EMG` channel at the acquisition rate, and
+  nothing in the pipeline resamples it. Spike detection would be one new module that works
+  on that raw trace and writes spike times and amplitudes as a table (`_spikes.csv`) in
+  step 2, plus a spike-rate column in `_combined.csv`; steps 3 and 4 then work on it
+  unchanged. How faithfully a spike is recorded is decided at acquisition
+  (`acq.SampleRate`: 10 kHz now, up to 19.2 kHz with 13 channels), not by the pipeline.
 - **Other per-frame measurements** (side camera, a second ROI): one entry in the config
   naming the file suffix, the clock it belongs to and its columns.
 - **ROI intensity straight from the TIFF folder** instead of the manual measure-and-export
   step.
-- **Old 9-channel files**: one adapter function in `session.py`.
 
-## 9. Verification and order of work
+## 9. Checked against two real sessions
+
+Two sessions of 2026-12-25 (80 s, one block, opto window at 73-75 s, Phantom in
+`framesync` on the wingbeat-driven clock, both Basler cameras) were read with a prototype
+of the reader.
+
+- **File format**: as section 2 describes. The files were written by a newer acquisition
+  script than the one on GitHub (its text is stored in `params.script_text`): the genotype
+  is no longer part of the file name, cue beeps are recorded, and the TIFFs are named
+  `<time stamp>_PhantomCamera_<frame>.tif` (`phantom.file_stem`).
+- **Stimulus**: `stimTable` and the LED monitor agree to one sample.
+- **Phantom frame clock**: pulses 3.2 ms wide, one per wingbeat. In one session 18,306
+  clock intervals span 18,306 wingbeats counted from the Hutchen signal; in the other one
+  beat was skipped; neither has a doubled pulse. Exactly 10 pulses fall between the
+  trigger and the end of the Recording gate, equal to the camera's post-trigger setting,
+  which confirms the end-anchored rule. The folders hold one file more than there are
+  pulses inside the gate (16,175 vs 16,174 and 15,798 vs 15,797): anchored from the end,
+  the first frame sits on the pulse 1 to 2 ms before the gate rises. The row count of the
+  measurement table decides whether that first frame exists; every later frame gets the
+  same time either way.
+- **Frame clock vs wingbeat phase**: locked to within about 5 degrees (circular SD), with
+  shifts of 20 to 50 degrees whenever the wingbeat amplitude drops, including during the
+  opto pulse. The optional phase check of section 6 would report this per frame.
+- **Basler**: 8,035 frames in each video, 7,995 trigger pulses recorded (see step 1). The
+  shutter line is high when idle and low while the camera exposes: it falls with the
+  trigger and rises 9 ms later, so exposures are counted on its falling edge.
+- **Wingbeat frequency channel**: `100 × volts` reads 1.29 % above the wingbeat rate
+  counted from the Hutchen signal, by the same factor in both sessions. The conversion
+  factor becomes a config value (default 100, the old rule).
+- **Analyzer amplitude channels** go above the nominal 10 V input range in up to about
+  1 % of the samples of a session, and clip at 10.89 V in a few hundredths of a percent.
+- **EMG channel**: no electrode in these sessions, so spike shape could not be measured.
+
+Suggested change to `run_session_unified.m`: store each camera's `FramesAcquired` at the
+start and end of every block. Frames can then be placed exactly in sessions with more
+than one block.
+
+## 10. Verification and order of work
 
 - Unit tests on synthetic signals for every module.
 - Parity tests: the old functions (occlusion filter, rescaling, power, lock-in, rise/fall,
   mean ± SEM, paired statistics) are copied verbatim into the tests and the new code must
   reproduce them on the same input wherever section 6 does not announce a change.
-- End-to-end test on real example sessions (section 10).
+- End-to-end test on the two sessions of section 9, and on further examples as they
+  arrive (section 11).
 
 Milestones, each pushed to the branch for you to look at:
 
@@ -325,19 +391,25 @@ Milestones, each pushed to the branch for you to look at:
 4. 4B (oscillation) and 4C (comparison).
 5. README, example configs, notebooks.
 
-## 10. What I need from you
+## 11. What I need from you
+
+Settled in the first review round:
+
+- The companion files are unchanged: `<base>_PhantomCamera.xlsx` from ImageJ (ROI in
+  column B, reference in D, ratio in E) and `<base>_TopCamera.csv` from Benifly (`Frame`,
+  `LeftWing`, `RightWing`).
+- Sessions recorded in September 2026 or earlier do not go through the new pipeline.
+- The frame-clock pulses are wide (3.2 ms measured) and frames are taken on the rising edge.
+
+Still open:
 
 1. Home of the code: this repository under `pipeline/`, or a new repository?
-2. Confirm or change the nine points of section 6, in particular N = flies (5).
-3. Spiracle measurements: still `<base>_PhantomCamera.xlsx` with ROI in column B, reference
-   in D, ratio in E, data from row 2?
-4. Wing tracking: still `<base>_TopCamera.csv` with `Frame`, `LeftWing`, `RightWing`, frame
-   numbers starting at 1? Is the side camera analysed at all?
-5. Device-triggered clock: when the device double-triggers, does the Phantom save an extra
-   frame? Is the trigger pulse wider than about 0.2 ms, so that 10 kHz sampling cannot miss it?
-6. Do sessions recorded before September 2026 (9 channels, 20 kHz) need to run through the
-   new pipeline?
-7. Anything in section 5 to drop, or anything missing from it?
-8. Example data to validate against, small is fine: one `hw.simulate` session, and one real
-   session per type you care about (opto with Phantom, oscillation, device-triggered,
-   fixed fps) with its `.xlsx` and `.csv` companions.
+2. Yes or no on the nine points of section 6, in particular N = flies (5).
+3. In the two example sessions the opto window is the last 2 s of the Phantom recording,
+   so no spiracle frames follow it. Is that pulse a response to analyse, or a
+   closed-spiracle reference for scaling the aperture? The answer sets what step 3 cuts
+   for this kind of session and what "0" means in the rescaling.
+4. Anything in section 5 to drop, or anything missing from it?
+5. One matching `_PhantomCamera.xlsx` and `_TopCamera.csv`, from any session, to test
+   step 2 on real tables. Later, one session of each other kind: oscillating visual,
+   fixed fps, and one with an EMG electrode.
